@@ -1,67 +1,65 @@
 import { NextResponse } from "next/server";
-import { getAnonClient } from "@/lib/supabase";
+import { AdminNotConfiguredError, getAdminClient } from "@/lib/supabase-admin";
+import { fail, readJson } from "@/lib/http";
+import { getClientIp } from "@/lib/client-ip";
+import { verifyTurnstile } from "@/lib/turnstile";
+import { RATE_LIMITS, RateLimitUnavailableError, rateLimit } from "@/lib/rate-limit";
+import { isValidSlug, validateRsvpBody } from "@/lib/validate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-function fail(error: string, status = 400) {
-  return NextResponse.json({ error }, { status });
-}
-
+/**
+ * POST /api/weddings/[slug]/rsvp
+ *
+ * Order: slug + body validation -> Turnstile -> wedding exists -> rate limit (5 / IP / hour / slug) -> insert.
+ * The existence check comes BEFORE the counter so attackers can't create unbounded rate_limits rows by
+ * posting to made-up slugs; Turnstile comes before both so only token-holders cost a DB read.
+ * The insert uses the service-role client: the anon INSERT policy on rsvps is removed by
+ * supabase/migrations/002_rate_limits.sql.
+ */
 export async function POST(req: Request, ctx: { params: Promise<{ slug: string }> }) {
   const { slug } = await ctx.params;
+  if (!isValidSlug(slug)) return fail("Wedding not found.", 404);
 
-  let body: Record<string, unknown>;
+  const parsed = await readJson(req, 20 * 1024);
+  if (!parsed.ok) return fail(parsed.error, parsed.status);
+
+  const v = validateRsvpBody(parsed.value);
+  if (!v.ok) return fail(v.error);
+  const rsvp = v.value;
+
+  const ip = getClientIp(req.headers);
+  const captcha = await verifyTurnstile((parsed.value as Record<string, unknown>).turnstileToken, ip);
+  if (!captcha.ok) return fail(captcha.error, captcha.status);
+
+  let admin;
   try {
-    body = await req.json();
-  } catch {
-    return fail("Invalid request.");
-  }
-
-  const guestName = typeof body.guest_name === "string" ? body.guest_name.trim() : "";
-  const email = typeof body.email === "string" ? body.email.trim() : "";
-  const message = typeof body.message === "string" ? body.message.trim() : "";
-  const attending = body.attending;
-  const guestCount = Number(body.guest_count ?? 1);
-
-  if (!guestName || guestName.length > 200) return fail("Please enter your name.");
-  if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
-    return fail("That doesn't look like a valid email.");
-  }
-  if (typeof attending !== "boolean") return fail("Please tell us if you can make it.");
-  if (!Number.isInteger(guestCount) || guestCount < 0 || guestCount > 20) {
-    return fail("Guest count must be between 0 and 20.");
-  }
-  if (message.length > 2000) return fail("Your message is too long.");
-
-  let supabase;
-  try {
-    supabase = getAnonClient();
+    admin = getAdminClient();
   } catch (e) {
     console.error(e);
     // TODO: configure Supabase credentials (.env.local / Vercel env vars) — see .env.example
-    return fail("Supabase is not configured. Add your project URL and anon key to .env.local.", 500);
+    return fail(e instanceof AdminNotConfiguredError ? e.message : "Server error.", 500);
   }
 
-  const { data: wedding, error: findError } = await supabase
-    .from("weddings")
-    .select("id")
-    .eq("slug", slug)
-    .maybeSingle();
+  const { data: wedding, error: findError } = await admin.from("weddings").select("id").eq("slug", slug).maybeSingle();
   if (findError) {
     console.error("RSVP wedding lookup failed:", findError);
     return fail("Could not send your RSVP. Please try again.", 500);
   }
   if (!wedding) return fail("Wedding not found.", 404);
 
-  const { error } = await supabase.from("rsvps").insert({
-    wedding_id: wedding.id,
-    guest_name: guestName,
-    email: email || null,
-    attending,
-    guest_count: attending ? guestCount : 0,
-    message: message || null,
-  });
+  try {
+    const { allowed } = await rateLimit(req, { scope: `rsvp:${slug}`, ...RATE_LIMITS.rsvp });
+    if (!allowed) return fail("Too many RSVPs from your network for this wedding. Please try again later.", 429);
+  } catch (e) {
+    if (e instanceof RateLimitUnavailableError) {
+      return fail("We can't process this right now. Please try again in a few minutes.", 503);
+    }
+    throw e;
+  }
+
+  const { error } = await admin.from("rsvps").insert({ wedding_id: wedding.id, ...rsvp });
   if (error) {
     console.error("RSVP insert failed:", error);
     return fail("Could not send your RSVP. Please try again.", 500);

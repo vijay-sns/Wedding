@@ -1,108 +1,70 @@
 import { NextResponse } from "next/server";
-import { getAnonClient, PHOTO_BUCKET } from "@/lib/supabase";
+import { PHOTO_BUCKET } from "@/lib/supabase";
+import { AdminNotConfiguredError, getAdminClient } from "@/lib/supabase-admin";
 import { buildBaseSlug } from "@/lib/slug";
-import { isHttpUrl, isIsoDate, wallClockToTimestamptz } from "@/lib/validate";
+import { fail, readJson } from "@/lib/http";
+import { getClientIp } from "@/lib/client-ip";
+import { verifyTurnstile } from "@/lib/turnstile";
+import { RATE_LIMITS, RateLimitUnavailableError, rateLimit } from "@/lib/rate-limit";
+import { signTicket, TICKET_TTL_SECONDS } from "@/lib/ticket";
+import { buildPhotoPath, validatePublishBody } from "@/lib/validate";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const MAX_PHOTOS = 20;
-const MAX_FILE_BYTES = 10 * 1024 * 1024; // matches bucket file_size_limit
-const MAX_NAMES = 10;
-const MAX_EVENTS = 20;
+const MAX_BODY_BYTES = 256 * 1024; // metadata only — photos never pass through this route
 const MAX_SLUG_PROBE = 50;
+// publish_wedding() accepts slugs up to 80 chars; leave room for the "-NN" collision suffix.
+const MAX_BASE_SLUG = 74;
 
-function fail(error: string, status = 400) {
-  return NextResponse.json({ error }, { status });
-}
-
-function safeFilename(name: string): string {
-  const cleaned = name
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
-    .replace(/^[-.]+/, "")
-    .slice(-80);
-  return cleaned || "photo";
-}
-
-type EventInput = { title?: unknown; when?: unknown; location?: unknown; description?: unknown };
-
+/**
+ * STEP 1 of publishing: POST /api/weddings  (JSON, no files)
+ *
+ * Order of checks (cheapest / side-effect-free first, every write last):
+ *   1. body size + JSON parse         (no side effects)
+ *   2. server-side validation         (no side effects; typos don't burn quota or a Turnstile token)
+ *   3. Cloudflare Turnstile siteverify (proves a human/browser; bots without a token never reach the counter)
+ *   4. rate limit (3 / IP / hour)     (increments only for requests that passed 1–3)
+ *   5. slug probe + signed upload URLs + signed publish ticket  (service role)
+ * Nothing is written to the database in this step; the browser then uploads photos straight to Storage
+ * (bypassing Vercel's ~4.5 MB body limit) and calls POST /api/weddings/finalize with the ticket.
+ */
 export async function POST(req: Request) {
-  let form: FormData;
+  const parsed = await readJson(req, MAX_BODY_BYTES);
+  if (!parsed.ok) return fail(parsed.error, parsed.status);
+
+  const v = validatePublishBody(parsed.value);
+  if (!v.ok) return fail(v.error);
+  const wedding = v.value;
+
+  const ip = getClientIp(req.headers);
+  const captcha = await verifyTurnstile((parsed.value as Record<string, unknown>).turnstileToken, ip);
+  if (!captcha.ok) return fail(captcha.error, captcha.status);
+
   try {
-    form = await req.formData();
-  } catch {
-    return fail("Invalid form submission.");
-  }
-
-  const names = form
-    .getAll("names")
-    .filter((v): v is string => typeof v === "string")
-    .map((n) => n.trim())
-    .filter(Boolean);
-  const date = String(form.get("date") ?? "").trim();
-  const songRaw = String(form.get("song") ?? "").trim();
-  const venue = String(form.get("venue") ?? "").trim();
-  const story = String(form.get("story") ?? "").trim();
-  const photos = form.getAll("photos").filter((v): v is File => typeof v !== "string" && v.size > 0);
-
-  if (!names.length) return fail("Please enter at least one name.");
-  if (names.length > MAX_NAMES) return fail(`Please use at most ${MAX_NAMES} names.`);
-  if (names.some((n) => n.length > 100)) return fail("Names must be 100 characters or fewer.");
-  if (!isIsoDate(date)) return fail("Please choose a valid date.");
-  let songUrl: string | null = null;
-  if (songRaw) {
-    songUrl = isHttpUrl(songRaw);
-    if (!songUrl) return fail("That doesn't look like a valid link.");
-  }
-  if (venue.length > 200) return fail("Venue must be 200 characters or fewer.");
-  if (story.length > 5000) return fail("Your story must be 5,000 characters or fewer.");
-
-  // Events: JSON array of { title, when: "YYYY-MM-DDTHH:mm", location }
-  const events: { title: string; starts_at: string; location: string | null; description: string | null; sort: number }[] = [];
-  const eventsRaw = form.get("events");
-  if (typeof eventsRaw === "string" && eventsRaw.trim()) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(eventsRaw);
-    } catch {
-      return fail("Invalid events.");
+    const { allowed } = await rateLimit(req, { scope: "publish", ...RATE_LIMITS.publish });
+    if (!allowed) return fail("You've created too many wedding sites recently. Please try again later.", 429);
+  } catch (e) {
+    if (e instanceof RateLimitUnavailableError) {
+      return fail("We can't process this right now. Please try again in a few minutes.", 503);
     }
-    if (!Array.isArray(parsed)) return fail("Invalid events.");
-    if (parsed.length > MAX_EVENTS) return fail(`Please add at most ${MAX_EVENTS} events.`);
-    for (let i = 0; i < parsed.length; i++) {
-      const e = (parsed[i] ?? {}) as EventInput;
-      const title = typeof e.title === "string" ? e.title.trim() : "";
-      const when = typeof e.when === "string" ? wallClockToTimestamptz(e.when) : null;
-      const location = typeof e.location === "string" ? e.location.trim() : "";
-      const description = typeof e.description === "string" ? e.description.trim() : "";
-      if (!title || title.length > 150) return fail("Each event needs a title (150 characters or fewer).");
-      if (!when) return fail("Each event needs a valid date and time.");
-      if (location.length > 200 || description.length > 1000) return fail("An event's details are too long.");
-      events.push({ title, starts_at: when, location: location || null, description: description || null, sort: i });
-    }
+    throw e;
   }
 
-  if (!photos.length) return fail("Please add at least one photo.");
-  if (photos.length > MAX_PHOTOS) return fail(`Please upload at most ${MAX_PHOTOS} photos.`);
-  for (const p of photos) {
-    if (!p.type.startsWith("image/")) return fail("Only image files can be uploaded.");
-    if (p.size > MAX_FILE_BYTES) return fail(`"${p.name}" is larger than 10 MB.`);
-  }
-
-  let supabase;
+  let admin;
   try {
-    supabase = getAnonClient();
+    admin = getAdminClient();
   } catch (e) {
     console.error(e);
     // TODO: configure Supabase credentials (.env.local / Vercel env vars) — see .env.example
-    return fail("Supabase is not configured. Add your project URL and anon key to .env.local.", 500);
+    return fail(e instanceof AdminNotConfiguredError ? e.message : "Server error.", 500);
   }
 
-  // 1) Pick the first free slug: base, base-2, base-3, … (public read via anon key + RLS).
-  const base = buildBaseSlug(names, process.env.NEXT_PUBLIC_SLUG_PREFIX);
-  const { data: taken, error: takenError } = await supabase
+  // Pick the first free slug: base, base-2, base-3, … (publish_wedding() re-checks atomically at finalize).
+  const base = buildBaseSlug(wedding.names, process.env.NEXT_PUBLIC_SLUG_PREFIX)
+    .slice(0, MAX_BASE_SLUG)
+    .replace(/-+$/g, "");
+  const { data: taken, error: takenError } = await admin
     .from("weddings")
     .select("slug")
     .like("slug", `${base}%`)
@@ -122,47 +84,27 @@ export async function POST(req: Request) {
   }
   if (!slug) return fail("Could not find a free link for your wedding. Please try again.", 500);
 
-  // 2) Upload photos to <slug>/<index>-<filename> (anon INSERT policy on storage.objects, see schema.sql).
-  //    There is no anon delete policy, so a failed upload can leave orphaned files; no DB row is created in that case.
-  const paths: string[] = [];
-  for (let i = 0; i < photos.length; i++) {
-    const file = photos[i];
-    const path = `${slug}/${i}-${safeFilename(file.name)}`;
-    const { error } = await supabase.storage
-      .from(PHOTO_BUCKET)
-      .upload(path, Buffer.from(await file.arrayBuffer()), {
-        contentType: file.type || "application/octet-stream",
-        upsert: false,
-      });
-    if (error) {
-      console.error("Photo upload failed:", error);
-      return fail("Could not upload your photos. Please try again.", 500);
+  // Signed upload URLs: one per photo, valid for a single object path, issued only after steps 1–4.
+  // Storage itself still enforces the bucket's 10 MB limit and image-only MIME types.
+  const uploads: { path: string; signedUrl: string; type: string }[] = [];
+  for (let i = 0; i < wedding.photos.length; i++) {
+    const path = buildPhotoPath(slug, i, wedding.photos[i].name);
+    const { data, error } = await admin.storage.from(PHOTO_BUCKET).createSignedUploadUrl(path);
+    if (error || !data) {
+      console.error("createSignedUploadUrl failed:", error);
+      return fail("Could not prepare your photo upload. Please try again.", 500);
     }
-    paths.push(path);
+    uploads.push({ path, signedUrl: data.signedUrl, type: wedding.photos[i].type });
   }
 
-  // 3) Create the wedding + events atomically via the publish_wedding() database function
-  //    (SECURITY DEFINER, executable by anon, validates all input). It re-checks slug uniqueness and
-  //    appends -2, -3… if another request took the slug in the meantime. Returns the final slug.
-  const { data: finalSlug, error: rpcError } = await supabase.rpc("publish_wedding", {
-    p_slug: slug,
-    p_names: names,
-    p_event_date: date,
-    p_venue: venue || null,
-    p_story: story || null,
-    p_song_url: songUrl,
-    p_photo_paths: paths,
-    p_events: events.map((e) => ({
-      title: e.title,
-      starts_at: e.starts_at,
-      location: e.location,
-      description: e.description,
-    })),
+  const { photos: _photos, ...data } = wedding;
+  void _photos;
+  const ticket = signTicket({
+    slug,
+    paths: uploads.map((u) => u.path),
+    data,
+    exp: Math.floor(Date.now() / 1000) + TICKET_TTL_SECONDS,
   });
-  if (rpcError || typeof finalSlug !== "string") {
-    console.error("publish_wedding failed:", rpcError);
-    return fail("Could not publish your wedding. Please try again.", 500);
-  }
 
-  return NextResponse.json({ slug: finalSlug });
+  return NextResponse.json({ slug, uploads, ticket });
 }

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { FormEvent } from "react";
+import TurnstileWidget, { turnstileConfigured } from "./TurnstileWidget";
 
 export default function RsvpForm({ slug }: { slug: string }) {
   const [name, setName] = useState("");
@@ -13,6 +14,8 @@ export default function RsvpForm({ slug }: { slug: string }) {
   const [emailInvalid, setEmailInvalid] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [done, setDone] = useState(false);
+  const [captcha, setCaptcha] = useState<string | null>(null);
+  const [captchaReset, setCaptchaReset] = useState(0);
   const [status, setStatus] = useState<{ kind: "none" | "ok" | "error"; message: string }>({
     kind: "none",
     message: "",
@@ -29,6 +32,14 @@ export default function RsvpForm({ slug }: { slug: string }) {
       setStatus({ kind: "none", message: "" });
       return;
     }
+    if (!turnstileConfigured) {
+      setStatus({ kind: "error", message: "Verification is not configured. // TODO: configure Turnstile keys" });
+      return;
+    }
+    if (!captcha) {
+      setStatus({ kind: "error", message: "Please complete the verification above and try again." });
+      return;
+    }
     setSubmitting(true);
     try {
       const res = await fetch(`/api/weddings/${encodeURIComponent(slug)}/rsvp`, {
@@ -40,6 +51,7 @@ export default function RsvpForm({ slug }: { slug: string }) {
           attending: attending === "yes",
           guest_count: Number(count) || 0,
           message: message.trim(),
+          turnstileToken: captcha,
         }),
       });
       const data: { error?: string } = await res.json().catch(() => ({}));
@@ -53,6 +65,9 @@ export default function RsvpForm({ slug }: { slug: string }) {
       });
     } finally {
       setSubmitting(false);
+      // Turnstile tokens are single-use: get a fresh one for the next attempt.
+      setCaptcha(null);
+      setCaptchaReset((n) => n + 1);
     }
   }
 
@@ -121,6 +136,8 @@ export default function RsvpForm({ slug }: { slug: string }) {
         </label>
         <textarea id="rsvp-message" value={message} onChange={(e) => setMessage(e.target.value)} />
       </div>
+
+      <TurnstileWidget onToken={setCaptcha} resetSignal={captchaReset} />
 
       <button type="submit" className="generate" disabled={submitting || done}>
         Send RSVP

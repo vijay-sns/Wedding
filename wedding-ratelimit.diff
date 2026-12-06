@@ -1,0 +1,1919 @@
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/.env.example wedding-ratelimit-draft/.env.example
+--- tribute-next/.env.example	2026-12-06 23:31:14.528624887 +0530
++++ wedding-ratelimit-draft/.env.example	2026-12-07 00:20:13.945201316 +0530
+@@ -9,7 +9,27 @@
+ # TODO: configure Supabase credentials — Project Settings → API → publishable "anon" key
+ NEXT_PUBLIC_SUPABASE_ANON_KEY=your-anon-key-here
+ 
+-# NOTE: no service_role key is used or needed. Never put it in this project.
++# SERVER-ONLY secret. Project Settings -> API -> "service_role" (or the newer "secret") key.
++# All writes (publish, RSVP, photo upload URLs, rate-limit counters) go through API routes using this key.
++# NEVER prefix it with NEXT_PUBLIC_, never commit it, set it in Vercel as a regular (non-public) variable.
++# TODO: configure Supabase credentials
++SUPABASE_SERVICE_ROLE_KEY=your-service-role-key-here
++
++# Cloudflare Turnstile (CAPTCHA) — see README "Abuse protection: rate limits & Turnstile".
++# Site key is public (browser); secret key is server-only.
++# TODO: configure Turnstile — Cloudflare dashboard -> Turnstile -> your widget
++NEXT_PUBLIC_TURNSTILE_SITE_KEY=your-turnstile-site-key-here
++TURNSTILE_SECRET_KEY=your-turnstile-secret-key-here
++#
++# LOCAL DEV ONLY — Cloudflare's official TEST keys (never use in production; they accept everything):
++#   NEXT_PUBLIC_TURNSTILE_SITE_KEY=1x00000000000000000000AA   (always passes)
++#   TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA  (always passes)
++#   (2x00000000000000000000AB / 2x0000000000000000000000000000000AA always FAIL, for testing the error path)
++
++# Optional: secret used to HMAC client IPs before they are stored. Defaults to the service-role key.
++RATE_LIMIT_SALT=
++# Optional: "true" lets requests through if the rate-limit store errors (default: fail closed, not recommended to change).
++RATE_LIMIT_FAIL_OPEN=
+ 
+ # Optional: prefix for generated slugs, e.g. "lash" -> /w/lash-ananya-rohan
+ NEXT_PUBLIC_SLUG_PREFIX=
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/README.md wedding-ratelimit-draft/README.md
+--- tribute-next/README.md	2026-12-06 23:35:58.835245211 +0530
++++ wedding-ratelimit-draft/README.md	2026-12-07 00:22:42.189213046 +0530
+@@ -5,7 +5,7 @@
+ Many weddings can be hosted from one deployment.
+ 
+ Stack: Next.js (App Router, TypeScript), `@supabase/supabase-js`, Supabase Postgres + Storage.
+-**Only the publishable anon key is used — there is no service_role key anywhere in this project.**
++**Reads use the publishable anon key. All writes (publish, RSVP, photo upload URLs, rate-limit counters) go through API routes using a server-only `SUPABASE_SERVICE_ROLE_KEY` — see "Abuse protection" below.**
+ 
+ ## ✅ Definition of done (non-negotiable)
+ 
+@@ -21,8 +21,9 @@
+ 
+ Tick these off in order:
+ 
+-- [ ] **Supabase project created** and **keys in `.env.local`** (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`) — see "Supabase setup"
+-- [ ] **`supabase/schema.sql` run** in the Supabase SQL Editor (no errors)
++- [ ] **Supabase project created** and **keys in `.env.local`** (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`) — see "Supabase setup"
++- [ ] **Turnstile keys in `.env.local`** (Cloudflare test keys are fine locally) — see "Abuse protection"
++- [ ] **`supabase/schema.sql` run**, then **`supabase/migrations/002_rate_limits.sql` run** in the Supabase SQL Editor (no errors)
+ - [ ] **`npm install`** done
+ - [ ] **`npm run dev`** running, http://localhost:3000 loads
+ - [ ] **Generate flow creates a wedding** with real data (check the new row in Table Editor → `weddings`)
+@@ -39,11 +40,12 @@
+ 5. **Project Settings → API**: copy
+    - **Project URL** (like `https://abcdefgh.supabase.co`)
+    - **Publishable key** (older dashboards: "anon public")
+-   - **Never** copy or use the `service_role` / secret key.
++   - **Secret / `service_role` key**: copy it too, but ONLY into `SUPABASE_SERVICE_ROLE_KEY` (server-side; never `NEXT_PUBLIC_`, never committed).
+ 6. Paste them into `.env.local`:
+    ```
+    NEXT_PUBLIC_SUPABASE_URL=https://abcdefgh.supabase.co
+    NEXT_PUBLIC_SUPABASE_ANON_KEY=<your publishable key>
++   SUPABASE_SERVICE_ROLE_KEY=<your secret / service_role key>
+    ```
+ 7. **SQL Editor → New query** → paste all of `supabase/schema.sql` → **Run**. It creates the tables, RLS policies,
+    the `publish_wedding()` function, the public `wedding-photos` bucket and its upload policy. Safe to re-run.
+@@ -63,33 +65,57 @@
+ Open http://localhost:3000, fill the form (≥1 photo, ≥1 name, a date), click **Generate my wedding site**, and you'll be
+ redirected to `http://localhost:3000/w/<slug>`. Restart `npm run dev` after editing `.env.local`.
+ 
++## Abuse protection: rate limits & Turnstile
++
++Writes are protected by three layers, in this order, on every request: **input validation → Cloudflare Turnstile → per-IP rate limit**.
++`supabase/migrations/002_rate_limits.sql` also removes the anon key's ability to write directly, so these checks cannot be bypassed
++by calling Supabase from the browser.
++
++| Endpoint | Limit | Counter scope |
++| --- | --- | --- |
++| `POST /api/weddings` (start publishing) | **3 per IP per hour** | `publish` |
++| `POST /api/weddings/[slug]/rsvp` | **5 per IP per hour, per wedding** | `rsvp:<slug>` |
++
++Over the limit → HTTP 429. Counter-store outage → HTTP 503 (fails closed). Change numbers in `RATE_LIMITS` in `lib/rate-limit.ts`.
++
++**Enable Turnstile**
++1. Cloudflare dashboard → **Turnstile** → **Add widget**. Add your hostnames (`localhost` for local dev, your Vercel domain later). Mode: **Managed**.
++2. Copy the **Site key** into `NEXT_PUBLIC_TURNSTILE_SITE_KEY` and the **Secret key** into `TURNSTILE_SECRET_KEY` (`.env.local` / Vercel env vars).
++3. **Local testing only:** Cloudflare's official *test* keys — site `1x00000000000000000000AA`, secret `1x0000000000000000000000000000000AA` (always pass). Never use them in production.
++4. Restart `npm run dev`.
++
++**Publish flow** (photos no longer pass through the app server, so Vercel's ~4.5 MB body limit doesn't apply):
++`POST /api/weddings` (JSON metadata + Turnstile token → signed upload URLs + signed ticket) → browser uploads each photo straight to
++Supabase Storage → `POST /api/weddings/finalize` (ticket → `publish_wedding()`).
++
+ ## Vercel — later, only after the local definition of done passes
+ 
+ **Do not deploy until the checklist above is fully ticked and the schema/security review is done.** Then: import the repo in
+-Vercel, set `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` (optionally `NEXT_PUBLIC_SLUG_PREFIX`) in
++Vercel, set `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` (optionally `NEXT_PUBLIC_SLUG_PREFIX`, `RATE_LIMIT_SALT`) in
+ Project Settings → Environment Variables, deploy. `vercel.json` raises the publish route's max duration to 60 s.
+ 
+ ## How publishing works
+ 
+-1. Browser validates (≥1 photo, ≥1 name, date, optional URL, events need title + time) and POSTs `multipart/form-data` to `/api/weddings`.
+-2. The route re-validates everything server-side (counts, lengths, image type, 10 MB/file, ≤20 photos).
+-3. Slug: names → lowercase, accents stripped, non-alphanumerics → `-`, names joined with `-`, optional `NEXT_PUBLIC_SLUG_PREFIX` first.
+-   The route reads existing slugs with the same prefix and picks the first free of `base`, `base-2`, `base-3`, ….
+-4. Photos are uploaded (anon key) to bucket `wedding-photos` at `<slug>/<index>-<filename>`.
+-5. The route calls the database function `publish_wedding(...)` (anon key). In **one transaction** it validates input,
+-   inserts the `weddings` row (re-checking uniqueness, appending `-2`, `-3`… if another request raced), inserts `wedding_events`,
+-   and returns the final slug.
+-6. The client does `router.push('/w/<slug>')`. `app/w/[slug]/page.tsx` (server component) reads the wedding, events and public photo URLs
+-   with the anon key; `notFound()` for unknown slugs.
+-7. RSVPs POST to `/api/weddings/[slug]/rsvp`, which inserts into `rsvps` under the anon INSERT policy.
++1. Browser validates (≥1 photo, ≥1 name, date, optional URL, events need title + time), gets a Turnstile token, and POSTs **JSON metadata
++   + file descriptors (name/type/size, no file bytes)** to `/api/weddings`.
++2. The route validates everything server-side (`lib/validate.ts`), verifies Turnstile, applies the 3/IP/hour rate limit, then picks a free slug
++   (`base`, `base-2`, `base-3`, …) and returns one **signed upload URL per photo** plus a signed, 30-minute **ticket** carrying the validated data.
++3. The browser uploads each photo directly to `wedding-photos/<slug>/<index>-<filename>` using its signed URL (no anon storage policy any more).
++4. The browser POSTs the ticket to `/api/weddings/finalize`. The route verifies the signature/expiry, blocks replays, confirms every photo exists in
++   Storage, then calls `publish_wedding(...)` with the service-role client. In **one transaction** it validates input, inserts the `weddings` row
++   (re-checking uniqueness), inserts `wedding_events`, and returns the final slug.
++5. The client does `router.push('/w/<slug>')`. `app/w/[slug]/page.tsx` (server component) reads the wedding, events and public photo URLs
++   with the **anon** key (read-only); `notFound()` for unknown slugs.
++6. RSVPs POST (with a Turnstile token) to `/api/weddings/[slug]/rsvp`, which validates, rate-limits (5/IP/hour/slug) and inserts into `rsvps`
++   with the service-role client.
+ 
+-If anything fails before step 5, no wedding row exists (the form shows the error in its message area).
++If anything fails before step 4, no wedding row exists (the form shows the error). Photos already uploaded stay in Storage (see Pre-Go-Live item 2).
+ 
+ ## 🔍 Pre-Go-Live Review (joint decisions — nothing below has been changed yet)
+ 
+ These items must be discussed and decided together **before any deployment**. They are documented only; no fixes have been applied.
+ 
+-1. **Abuse protection (anon key in the browser).** The public anon key ships to every visitor, so anyone can call `publish_wedding`, upload photos, or spam RSVPs — there is currently no rate limiting and no captcha. Real protection needs a server-side secret (e.g. a service role key or a captcha secret used only in API routes).
++1. **Abuse protection (anon key in the browser).** *(Draft patch in this branch adds Turnstile, rate limits and a service-role write path — pending joint review.)* The public anon key ships to every visitor, so anyone can call `publish_wedding`, upload photos, or spam RSVPs — there is currently no rate limiting and no captcha. Real protection needs a server-side secret (e.g. a service role key or a captcha secret used only in API routes).
+    - **Decide:** add rate limiting, a captcha, or both — and accept a server-side secret to support it.
+ 
+ 2. **Orphaned photos on failed publish.** Photos upload before the wedding row is created. If publishing fails partway, those files stay in `wedding-photos/<slug>/` with no wedding row and no automatic cleanup (anon has no delete permission by design).
+@@ -98,7 +124,7 @@
+ 3. **No owner accounts.** There is no per-wedding login. Editing a wedding and reading RSVPs happen only in the Supabase dashboard.
+    - **Decide:** is per-wedding owner auth required for v1, or is a dashboard-only workflow acceptable?
+ 
+-4. **Vercel request size limit (~4.5 MB).** **Current state:** photos are sent from the browser to the Next.js route `/api/weddings`, which then uploads them to Supabase Storage. This works locally but **will fail on Vercel** for any submission over ~4.5 MB total (HTTP 413). The storage policy already allows direct browser uploads with the anon key, but the client does **not** use that path yet.
++4. **Vercel request size limit (~4.5 MB).** *(Draft patch in this branch switches to signed direct-to-Storage uploads — pending joint review.)* **Current state:** photos are sent from the browser to the Next.js route `/api/weddings`, which then uploads them to Supabase Storage. This works locally but **will fail on Vercel** for any submission over ~4.5 MB total (HTTP 413). The storage policy already allows direct browser uploads with the anon key, but the client does **not** use that path yet.
+    - **Decide/confirm:** switch to direct browser-to-Supabase Storage uploads (form then sends only file paths to the API) before any Vercel deploy, and document the final path here.
+ 
+ 5. **Timezones and HEIC photos.** Event times are stored exactly as typed, with no timezone conversion. HEIC/HEIF photos upload successfully but most browsers (everything except Safari) cannot display them.
+@@ -106,18 +132,16 @@
+ 
+ ## Security model & things to review before going live
+ 
+-- **Anon can**: read `weddings`/`wedding_events`; call `publish_wedding()`; insert `rsvps`; upload new objects matching
+-  `<slug>/<n>-<filename>` to `wedding-photos`. **Anon cannot**: insert/update/delete `weddings`/`wedding_events` directly, read `rsvps`,
+-  list/overwrite/delete storage objects.
+-- **Spam/abuse (not solvable with anon-only)**: the anon key is public (it's in the browser bundle), so anyone can call
+-  `publish_wedding`, upload files (≤10 MB each, images only, but unlimited count) and post RSVPs. Before launch add rate limiting/CAPTCHA
+-  (e.g. Turnstile + Vercel WAF), or move writes behind a server-only secret (which would need a service role key — deliberately not used here).
++- **Anon can** (after `002_rate_limits.sql`): read `weddings`/`wedding_events` and fetch public photo URLs. **Anon cannot**: write anything,
++  call `publish_wedding()`, insert `rsvps`, upload to Storage, read `rsvps` or `rate_limits`. All writes use the server-only service-role key
++  inside API routes, behind validation + Turnstile + rate limits. **Never expose `SUPABASE_SERVICE_ROLE_KEY` to the browser.**
++- **Remaining abuse surface**: a solved-captcha bot is still capped at 3 publishes/IP/hour and 5 RSVPs/IP/hour/wedding; limits are per IP
++  (shared NATs share a quota; IPv6 is bucketed by /64). Photos uploaded but never published are not auto-deleted.
+ - **Orphaned files**: no anon delete policy, so a failed publish can leave uploaded photos with no wedding row. Clean up manually / scheduled job.
+ - **No owners / no editing**: no accounts or edit links; edit or delete weddings in the Supabase dashboard.
+ - **RSVP privacy**: RSVPs (with guest emails) aren't readable through the API; view them in the Table Editor. Anyone can RSVP to any wedding, repeatedly.
+ - **Slug collisions**: handled in the route (probe) and atomically in `publish_wedding`. In a rare race the photo folder may differ from the final slug (paths are stored in the row, so it still works). Slugs are public and guessable.
+ - **Storage limits**: bucket is public (anyone with a file URL can view it), 10 MB/file; free tier has 1 GB. HEIC stores fine but most browsers can't display it in `<img>`.
+-- **Vercel request-body limit (~4.5 MB)**: photos are posted through a Next.js route, so serverless deployments reject larger bodies (HTTP 413).
+-  Fine locally; before deploying, upload photos directly from the browser to Storage (the anon INSERT policy already allows it) or compress client-side.
++- **Vercel request-body limit (~4.5 MB)**: handled in the draft patch — photos upload straight from the browser to Storage via signed URLs; only small JSON hits the API routes.
+ - **Event times** are stored as wall-clock times (no timezone conversion).
+-- `.env.local` is git-ignored; only publishable values belong there.
++- `.env.local` is git-ignored; it holds the service-role and Turnstile secret keys, so never commit or share it.
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/REVIEW.md wedding-ratelimit-draft/REVIEW.md
+--- tribute-next/REVIEW.md	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/REVIEW.md	2026-12-07 00:23:45.941123140 +0530
+@@ -0,0 +1,58 @@
++# Review: rate limits + Turnstile + locked-down writes (DRAFT — nothing committed, pushed or deployed)
++
++Base: `/workspace/tribute-next` = github.com/vijay-sns/Wedding `main` @ `2ce5a7d`. Full diff: `/workspace/wedding-ratelimit.diff`.
++`supabase/schema.sql` is untouched; everything new is in `supabase/migrations/002_rate_limits.sql`.
++
++## What changed (short)
++- **Migration `002_rate_limits.sql`**: `rate_limits` table (RLS on, no policies, all grants revoked from anon/authenticated) + `check_rate_limit()`
++  (SECURITY DEFINER, EXECUTE only for `service_role`); drops the anon `rsvps` insert policy and the anon `storage.objects` upload policy;
++  revokes anon/authenticated EXECUTE on `publish_wedding()` and write privileges on the three tables.
++- **Routes**: `POST /api/weddings` (validate → Turnstile → 3/IP/hour → slug + signed upload URLs + signed ticket), new `POST /api/weddings/finalize`
++  (ticket → `publish_wedding()`), `POST /api/weddings/[slug]/rsvp` (validate → Turnstile → wedding exists → 5/IP/hour/slug → insert).
++- **Helpers**: `lib/supabase-admin.ts` (service-role client, `import "server-only"`), `lib/rate-limit.ts`, `lib/turnstile.ts`, `lib/validate.ts`
++  (hand-written, no zod), `lib/client-ip.ts` (IP + HMAC hash), `lib/ticket.ts` (HMAC-signed publish ticket), `lib/http.ts`.
++- **UI**: `TurnstileWidget.tsx` placed just above each submit button (only a 16 px bottom margin; no restyling). Button text is still
++  "Generate my wedding site". Photos now upload browser → Storage via signed URLs (removes the Vercel ~4.5 MB body problem).
++- **New deps**: `server-only` (runtime), `tsx` (dev, for `npm run test:lib`).
++- **Reverses the earlier "anon key only" decision.** Needed because with anon write access anyone can skip the API routes entirely.
++
++## The four checks
++
++**1. Atomic rate limiting — pass.** One `INSERT … ON CONFLICT (ip_hash, scope) DO UPDATE` statement counts the hit, resets an expired window and
++returns `count <= limit`; Postgres row-locks the PK, so concurrent requests cannot both read the same count. Tested in PGlite (real Postgres engine):
++publish 3 allowed then blocked; other IP unaffected; `rsvp:a` 5 allowed then blocked while `rsvp:b` is separate; window expiry resets to 1.
++Fixed window ⇒ up to 2× burst across a window boundary. Turnstile runs *before* the counter so bots without a token can't burn a real user's quota;
++validation runs first so typos don't cost quota. Store errors **fail closed** (503).
++
++**2. Permissions/revokes — pass.** Tested as the `anon`, `authenticated` and `service_role` roles after running `schema.sql` then the migration (twice):
++anon/authenticated are denied `publish_wedding`, `check_rate_limit`, INSERT on `rsvps`/`weddings`, and all access to `rate_limits`; `service_role` can do all of it.
++Explicit `REVOKE … FROM anon, authenticated` is used because on Supabase "revoke from public" alone doesn't remove default grants.
++Not testable offline: the Storage-API side (policy drop is a plain `DROP POLICY`; signed uploads use the service role, which bypasses RLS).
++
++**3. Cleanup safety — pass.** Each call deletes only `expires_at < now()` rows (indexed). Correctness doesn't depend on it — an expired row for the same
++key is reset by the upsert itself — so a missed cleanup only costs disk. IPs are stored only as HMAC-SHA256 hashes; RSVP rows are created only for
++slugs that exist (checked before counting), so the table can't be inflated with made-up slugs. Optional `pg_cron` job is included, commented out, in the migration.
++
++**4. Public read pages — pass (offline) / confirm on real project.** `app/w/[slug]/page.tsx` and `lib/supabase.ts` are unchanged and still use the anon key.
++The migration doesn't touch the SELECT policies or SELECT privileges on `weddings`/`wedding_events` (verified: anon still reads them; anon reads 0 rows from `rsvps`),
++and the bucket stays public, so photo URLs keep working without any storage policy. First real check = the README test checklist.
++
++## Verification run
++`npm run lint` (tsc) ✔ · `npm run build` ✔ (placeholder env) · `npm run test:lib` ✔ (validators, IP/IPv6 handling, memory limiter, ticket tamper/expiry) ·
++`next dev` smoke test with Cloudflare test keys ✔ (400 on bad input, 429 on the 4th valid publish from one IP, other IP not limited).
++**Not tested** (needs your real Supabase + Cloudflare): signed-upload round trip, live Turnstile widget, real `check_rate_limit` over PostgREST.
++
++## Enable it (short)
++1. Run `schema.sql`, then `supabase/migrations/002_rate_limits.sql`, in the Supabase SQL Editor. **Deploy/run the new app code first or together** —
++   the old build can no longer publish or RSVP once the migration has run.
++2. `.env.local`: add `SUPABASE_SERVICE_ROLE_KEY` (server-only, never `NEXT_PUBLIC_`), `NEXT_PUBLIC_TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`.
++   Local testing: Cloudflare *test* keys `1x00000000000000000000AA` / `1x0000000000000000000000000000000AA` (always pass; never in production).
++3. Production keys: Cloudflare dashboard → Turnstile → Add widget → add your hostnames → copy Site key + Secret key.
++4. Limits live in `RATE_LIMITS` in `lib/rate-limit.ts` (publish 3/h/IP, RSVP 5/h/IP/slug). Full details in README → "Abuse protection".
++
++## Open decisions / known gaps
++- Service-role key now exists in the app (server-side only) — please confirm you accept this reversal.
++- Orphaned photos from abandoned publishes are still not cleaned (could add a scheduled sweep now that the server has delete rights).
++- Per-IP limits: shared networks share a quota; behind anything other than Vercel the IP headers are spoofable. An all-slugs RSVP cap per IP is not included.
++- Finalize replay guard has a tiny simultaneous-replay race (duplicate page, same photos); bounded by the 3/h publish limit.
++- If you add a Content-Security-Policy later, allow `challenges.cloudflare.com` (script + frame) and your Supabase host (connect).
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/app/api/weddings/[slug]/rsvp/route.ts wedding-ratelimit-draft/app/api/weddings/[slug]/rsvp/route.ts
+--- tribute-next/app/api/weddings/[slug]/rsvp/route.ts	2026-12-06 23:30:53.327840141 +0530
++++ wedding-ratelimit-draft/app/api/weddings/[slug]/rsvp/route.ts	2026-12-07 00:23:17.209081730 +0530
+@@ -1,67 +1,65 @@
+ import { NextResponse } from "next/server";
+-import { getAnonClient } from "@/lib/supabase";
++import { AdminNotConfiguredError, getAdminClient } from "@/lib/supabase-admin";
++import { fail, readJson } from "@/lib/http";
++import { getClientIp } from "@/lib/client-ip";
++import { verifyTurnstile } from "@/lib/turnstile";
++import { RATE_LIMITS, RateLimitUnavailableError, rateLimit } from "@/lib/rate-limit";
++import { isValidSlug, validateRsvpBody } from "@/lib/validate";
+ 
+ export const runtime = "nodejs";
+ export const dynamic = "force-dynamic";
+ 
+-function fail(error: string, status = 400) {
+-  return NextResponse.json({ error }, { status });
+-}
+-
++/**
++ * POST /api/weddings/[slug]/rsvp
++ *
++ * Order: slug + body validation -> Turnstile -> wedding exists -> rate limit (5 / IP / hour / slug) -> insert.
++ * The existence check comes BEFORE the counter so attackers can't create unbounded rate_limits rows by
++ * posting to made-up slugs; Turnstile comes before both so only token-holders cost a DB read.
++ * The insert uses the service-role client: the anon INSERT policy on rsvps is removed by
++ * supabase/migrations/002_rate_limits.sql.
++ */
+ export async function POST(req: Request, ctx: { params: Promise<{ slug: string }> }) {
+   const { slug } = await ctx.params;
++  if (!isValidSlug(slug)) return fail("Wedding not found.", 404);
+ 
+-  let body: Record<string, unknown>;
+-  try {
+-    body = await req.json();
+-  } catch {
+-    return fail("Invalid request.");
+-  }
++  const parsed = await readJson(req, 20 * 1024);
++  if (!parsed.ok) return fail(parsed.error, parsed.status);
+ 
+-  const guestName = typeof body.guest_name === "string" ? body.guest_name.trim() : "";
+-  const email = typeof body.email === "string" ? body.email.trim() : "";
+-  const message = typeof body.message === "string" ? body.message.trim() : "";
+-  const attending = body.attending;
+-  const guestCount = Number(body.guest_count ?? 1);
+-
+-  if (!guestName || guestName.length > 200) return fail("Please enter your name.");
+-  if (email && (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))) {
+-    return fail("That doesn't look like a valid email.");
+-  }
+-  if (typeof attending !== "boolean") return fail("Please tell us if you can make it.");
+-  if (!Number.isInteger(guestCount) || guestCount < 0 || guestCount > 20) {
+-    return fail("Guest count must be between 0 and 20.");
+-  }
+-  if (message.length > 2000) return fail("Your message is too long.");
++  const v = validateRsvpBody(parsed.value);
++  if (!v.ok) return fail(v.error);
++  const rsvp = v.value;
+ 
+-  let supabase;
++  const ip = getClientIp(req.headers);
++  const captcha = await verifyTurnstile((parsed.value as Record<string, unknown>).turnstileToken, ip);
++  if (!captcha.ok) return fail(captcha.error, captcha.status);
++
++  let admin;
+   try {
+-    supabase = getAnonClient();
++    admin = getAdminClient();
+   } catch (e) {
+     console.error(e);
+     // TODO: configure Supabase credentials (.env.local / Vercel env vars) — see .env.example
+-    return fail("Supabase is not configured. Add your project URL and anon key to .env.local.", 500);
++    return fail(e instanceof AdminNotConfiguredError ? e.message : "Server error.", 500);
+   }
+ 
+-  const { data: wedding, error: findError } = await supabase
+-    .from("weddings")
+-    .select("id")
+-    .eq("slug", slug)
+-    .maybeSingle();
++  const { data: wedding, error: findError } = await admin.from("weddings").select("id").eq("slug", slug).maybeSingle();
+   if (findError) {
+     console.error("RSVP wedding lookup failed:", findError);
+     return fail("Could not send your RSVP. Please try again.", 500);
+   }
+   if (!wedding) return fail("Wedding not found.", 404);
+ 
+-  const { error } = await supabase.from("rsvps").insert({
+-    wedding_id: wedding.id,
+-    guest_name: guestName,
+-    email: email || null,
+-    attending,
+-    guest_count: attending ? guestCount : 0,
+-    message: message || null,
+-  });
++  try {
++    const { allowed } = await rateLimit(req, { scope: `rsvp:${slug}`, ...RATE_LIMITS.rsvp });
++    if (!allowed) return fail("Too many RSVPs from your network for this wedding. Please try again later.", 429);
++  } catch (e) {
++    if (e instanceof RateLimitUnavailableError) {
++      return fail("We can't process this right now. Please try again in a few minutes.", 503);
++    }
++    throw e;
++  }
++
++  const { error } = await admin.from("rsvps").insert({ wedding_id: wedding.id, ...rsvp });
+   if (error) {
+     console.error("RSVP insert failed:", error);
+     return fail("Could not send your RSVP. Please try again.", 500);
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/app/api/weddings/finalize/route.ts wedding-ratelimit-draft/app/api/weddings/finalize/route.ts
+--- tribute-next/app/api/weddings/finalize/route.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/app/api/weddings/finalize/route.ts	2026-12-07 00:23:17.208986503 +0530
+@@ -0,0 +1,96 @@
++import { NextResponse } from "next/server";
++import { PHOTO_BUCKET } from "@/lib/supabase";
++import { AdminNotConfiguredError, getAdminClient } from "@/lib/supabase-admin";
++import { fail, readJson } from "@/lib/http";
++import { verifyTicket } from "@/lib/ticket";
++import { isValidPhotoPath, isValidSlug } from "@/lib/validate";
++
++export const runtime = "nodejs";
++export const dynamic = "force-dynamic";
++
++/**
++ * STEP 2 of publishing: POST /api/weddings/finalize  { ticket }
++ *
++ * The ticket was minted by POST /api/weddings after Turnstile + rate limit + validation, so this step needs
++ * neither. It only:
++ *   - verifies the HMAC signature and expiry (30 min),
++ *   - re-checks slug / photo-path patterns,
++ *   - rejects replays (a photo path already attached to a wedding),
++ *   - confirms every photo really exists in Storage,
++ *   - calls publish_wedding() through the service-role client.
++ */
++export async function POST(req: Request) {
++  const parsed = await readJson(req, 200_000);
++  if (!parsed.ok) return fail(parsed.error, parsed.status);
++  const raw = parsed.value as Record<string, unknown> | null;
++
++  let t;
++  try {
++    t = verifyTicket(raw?.ticket);
++  } catch (e) {
++    console.error(e);
++    // TODO: configure Supabase credentials (service role key is also the ticket-signing secret)
++    return fail("Supabase is not configured. Add SUPABASE_SERVICE_ROLE_KEY to .env.local.", 500);
++  }
++  if (!t.ok) return fail("This publish request has expired. Please generate again.", 403);
++  const { slug, paths, data } = t.payload;
++
++  if (
++    !isValidSlug(slug) ||
++    !Array.isArray(paths) ||
++    paths.length < 1 ||
++    paths.length > 20 ||
++    !paths.every((p) => isValidPhotoPath(p) && p.startsWith(`${slug}/`))
++  ) {
++    return fail("Invalid publish request.", 400);
++  }
++
++  let admin;
++  try {
++    admin = getAdminClient();
++  } catch (e) {
++    console.error(e);
++    return fail(e instanceof AdminNotConfiguredError ? e.message : "Server error.", 500);
++  }
++
++  // Replay guard: a ticket can publish once. (Residual race between two simultaneous replays is
++  // limited to a duplicate page with the same photos — still bounded by the 3/hour publish limit that issued the ticket.)
++  const { data: existing, error: existsError } = await admin
++    .from("weddings")
++    .select("slug")
++    .contains("photo_paths", [paths[0]])
++    .limit(1);
++  if (existsError) {
++    console.error("Replay check failed:", existsError);
++    return fail("Could not reach the database. Please try again.", 500);
++  }
++  if (existing && existing.length) return fail("This wedding site has already been published.", 409);
++
++  // All photos must have been uploaded.
++  const { data: listed, error: listError } = await admin.storage.from(PHOTO_BUCKET).list(slug, { limit: 100 });
++  if (listError) {
++    console.error("Storage list failed:", listError);
++    return fail("Could not check your photos. Please try again.", 500);
++  }
++  const present = new Set((listed ?? []).map((o) => `${slug}/${o.name}`));
++  if (!paths.every((p) => present.has(p))) {
++    return fail("Some photos didn't finish uploading. Please try again.", 400);
++  }
++
++  const { data: finalSlug, error: rpcError } = await admin.rpc("publish_wedding", {
++    p_slug: slug,
++    p_names: data.names,
++    p_event_date: data.date,
++    p_venue: data.venue,
++    p_story: data.story,
++    p_song_url: data.song_url,
++    p_photo_paths: paths,
++    p_events: data.events,
++  });
++  if (rpcError || typeof finalSlug !== "string") {
++    console.error("publish_wedding failed:", rpcError);
++    return fail("Could not publish your wedding. Please try again.", 500);
++  }
++
++  return NextResponse.json({ slug: finalSlug });
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/app/api/weddings/route.ts wedding-ratelimit-draft/app/api/weddings/route.ts
+--- tribute-next/app/api/weddings/route.ts	2026-12-06 23:30:53.327725376 +0530
++++ wedding-ratelimit-draft/app/api/weddings/route.ts	2026-12-07 00:23:17.208782318 +0530
+@@ -1,108 +1,70 @@
+ import { NextResponse } from "next/server";
+-import { getAnonClient, PHOTO_BUCKET } from "@/lib/supabase";
++import { PHOTO_BUCKET } from "@/lib/supabase";
++import { AdminNotConfiguredError, getAdminClient } from "@/lib/supabase-admin";
+ import { buildBaseSlug } from "@/lib/slug";
+-import { isHttpUrl, isIsoDate, wallClockToTimestamptz } from "@/lib/validate";
++import { fail, readJson } from "@/lib/http";
++import { getClientIp } from "@/lib/client-ip";
++import { verifyTurnstile } from "@/lib/turnstile";
++import { RATE_LIMITS, RateLimitUnavailableError, rateLimit } from "@/lib/rate-limit";
++import { signTicket, TICKET_TTL_SECONDS } from "@/lib/ticket";
++import { buildPhotoPath, validatePublishBody } from "@/lib/validate";
+ 
+ export const runtime = "nodejs";
+ export const dynamic = "force-dynamic";
+ 
+-const MAX_PHOTOS = 20;
+-const MAX_FILE_BYTES = 10 * 1024 * 1024; // matches bucket file_size_limit
+-const MAX_NAMES = 10;
+-const MAX_EVENTS = 20;
++const MAX_BODY_BYTES = 256 * 1024; // metadata only — photos never pass through this route
+ const MAX_SLUG_PROBE = 50;
++// publish_wedding() accepts slugs up to 80 chars; leave room for the "-NN" collision suffix.
++const MAX_BASE_SLUG = 74;
+ 
+-function fail(error: string, status = 400) {
+-  return NextResponse.json({ error }, { status });
+-}
+-
+-function safeFilename(name: string): string {
+-  const cleaned = name
+-    .normalize("NFKD")
+-    .replace(/[\u0300-\u036f]/g, "")
+-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+-    .replace(/^[-.]+/, "")
+-    .slice(-80);
+-  return cleaned || "photo";
+-}
+-
+-type EventInput = { title?: unknown; when?: unknown; location?: unknown; description?: unknown };
+-
++/**
++ * STEP 1 of publishing: POST /api/weddings  (JSON, no files)
++ *
++ * Order of checks (cheapest / side-effect-free first, every write last):
++ *   1. body size + JSON parse         (no side effects)
++ *   2. server-side validation         (no side effects; typos don't burn quota or a Turnstile token)
++ *   3. Cloudflare Turnstile siteverify (proves a human/browser; bots without a token never reach the counter)
++ *   4. rate limit (3 / IP / hour)     (increments only for requests that passed 1–3)
++ *   5. slug probe + signed upload URLs + signed publish ticket  (service role)
++ * Nothing is written to the database in this step; the browser then uploads photos straight to Storage
++ * (bypassing Vercel's ~4.5 MB body limit) and calls POST /api/weddings/finalize with the ticket.
++ */
+ export async function POST(req: Request) {
+-  let form: FormData;
+-  try {
+-    form = await req.formData();
+-  } catch {
+-    return fail("Invalid form submission.");
+-  }
++  const parsed = await readJson(req, MAX_BODY_BYTES);
++  if (!parsed.ok) return fail(parsed.error, parsed.status);
+ 
+-  const names = form
+-    .getAll("names")
+-    .filter((v): v is string => typeof v === "string")
+-    .map((n) => n.trim())
+-    .filter(Boolean);
+-  const date = String(form.get("date") ?? "").trim();
+-  const songRaw = String(form.get("song") ?? "").trim();
+-  const venue = String(form.get("venue") ?? "").trim();
+-  const story = String(form.get("story") ?? "").trim();
+-  const photos = form.getAll("photos").filter((v): v is File => typeof v !== "string" && v.size > 0);
+-
+-  if (!names.length) return fail("Please enter at least one name.");
+-  if (names.length > MAX_NAMES) return fail(`Please use at most ${MAX_NAMES} names.`);
+-  if (names.some((n) => n.length > 100)) return fail("Names must be 100 characters or fewer.");
+-  if (!isIsoDate(date)) return fail("Please choose a valid date.");
+-  let songUrl: string | null = null;
+-  if (songRaw) {
+-    songUrl = isHttpUrl(songRaw);
+-    if (!songUrl) return fail("That doesn't look like a valid link.");
+-  }
+-  if (venue.length > 200) return fail("Venue must be 200 characters or fewer.");
+-  if (story.length > 5000) return fail("Your story must be 5,000 characters or fewer.");
++  const v = validatePublishBody(parsed.value);
++  if (!v.ok) return fail(v.error);
++  const wedding = v.value;
++
++  const ip = getClientIp(req.headers);
++  const captcha = await verifyTurnstile((parsed.value as Record<string, unknown>).turnstileToken, ip);
++  if (!captcha.ok) return fail(captcha.error, captcha.status);
+ 
+-  // Events: JSON array of { title, when: "YYYY-MM-DDTHH:mm", location }
+-  const events: { title: string; starts_at: string; location: string | null; description: string | null; sort: number }[] = [];
+-  const eventsRaw = form.get("events");
+-  if (typeof eventsRaw === "string" && eventsRaw.trim()) {
+-    let parsed: unknown;
+-    try {
+-      parsed = JSON.parse(eventsRaw);
+-    } catch {
+-      return fail("Invalid events.");
+-    }
+-    if (!Array.isArray(parsed)) return fail("Invalid events.");
+-    if (parsed.length > MAX_EVENTS) return fail(`Please add at most ${MAX_EVENTS} events.`);
+-    for (let i = 0; i < parsed.length; i++) {
+-      const e = (parsed[i] ?? {}) as EventInput;
+-      const title = typeof e.title === "string" ? e.title.trim() : "";
+-      const when = typeof e.when === "string" ? wallClockToTimestamptz(e.when) : null;
+-      const location = typeof e.location === "string" ? e.location.trim() : "";
+-      const description = typeof e.description === "string" ? e.description.trim() : "";
+-      if (!title || title.length > 150) return fail("Each event needs a title (150 characters or fewer).");
+-      if (!when) return fail("Each event needs a valid date and time.");
+-      if (location.length > 200 || description.length > 1000) return fail("An event's details are too long.");
+-      events.push({ title, starts_at: when, location: location || null, description: description || null, sort: i });
++  try {
++    const { allowed } = await rateLimit(req, { scope: "publish", ...RATE_LIMITS.publish });
++    if (!allowed) return fail("You've created too many wedding sites recently. Please try again later.", 429);
++  } catch (e) {
++    if (e instanceof RateLimitUnavailableError) {
++      return fail("We can't process this right now. Please try again in a few minutes.", 503);
+     }
++    throw e;
+   }
+ 
+-  if (!photos.length) return fail("Please add at least one photo.");
+-  if (photos.length > MAX_PHOTOS) return fail(`Please upload at most ${MAX_PHOTOS} photos.`);
+-  for (const p of photos) {
+-    if (!p.type.startsWith("image/")) return fail("Only image files can be uploaded.");
+-    if (p.size > MAX_FILE_BYTES) return fail(`"${p.name}" is larger than 10 MB.`);
+-  }
+-
+-  let supabase;
++  let admin;
+   try {
+-    supabase = getAnonClient();
++    admin = getAdminClient();
+   } catch (e) {
+     console.error(e);
+     // TODO: configure Supabase credentials (.env.local / Vercel env vars) — see .env.example
+-    return fail("Supabase is not configured. Add your project URL and anon key to .env.local.", 500);
++    return fail(e instanceof AdminNotConfiguredError ? e.message : "Server error.", 500);
+   }
+ 
+-  // 1) Pick the first free slug: base, base-2, base-3, … (public read via anon key + RLS).
+-  const base = buildBaseSlug(names, process.env.NEXT_PUBLIC_SLUG_PREFIX);
+-  const { data: taken, error: takenError } = await supabase
++  // Pick the first free slug: base, base-2, base-3, … (publish_wedding() re-checks atomically at finalize).
++  const base = buildBaseSlug(wedding.names, process.env.NEXT_PUBLIC_SLUG_PREFIX)
++    .slice(0, MAX_BASE_SLUG)
++    .replace(/-+$/g, "");
++  const { data: taken, error: takenError } = await admin
+     .from("weddings")
+     .select("slug")
+     .like("slug", `${base}%`)
+@@ -122,47 +84,27 @@
+   }
+   if (!slug) return fail("Could not find a free link for your wedding. Please try again.", 500);
+ 
+-  // 2) Upload photos to <slug>/<index>-<filename> (anon INSERT policy on storage.objects, see schema.sql).
+-  //    There is no anon delete policy, so a failed upload can leave orphaned files; no DB row is created in that case.
+-  const paths: string[] = [];
+-  for (let i = 0; i < photos.length; i++) {
+-    const file = photos[i];
+-    const path = `${slug}/${i}-${safeFilename(file.name)}`;
+-    const { error } = await supabase.storage
+-      .from(PHOTO_BUCKET)
+-      .upload(path, Buffer.from(await file.arrayBuffer()), {
+-        contentType: file.type || "application/octet-stream",
+-        upsert: false,
+-      });
+-    if (error) {
+-      console.error("Photo upload failed:", error);
+-      return fail("Could not upload your photos. Please try again.", 500);
++  // Signed upload URLs: one per photo, valid for a single object path, issued only after steps 1–4.
++  // Storage itself still enforces the bucket's 10 MB limit and image-only MIME types.
++  const uploads: { path: string; signedUrl: string; type: string }[] = [];
++  for (let i = 0; i < wedding.photos.length; i++) {
++    const path = buildPhotoPath(slug, i, wedding.photos[i].name);
++    const { data, error } = await admin.storage.from(PHOTO_BUCKET).createSignedUploadUrl(path);
++    if (error || !data) {
++      console.error("createSignedUploadUrl failed:", error);
++      return fail("Could not prepare your photo upload. Please try again.", 500);
+     }
+-    paths.push(path);
++    uploads.push({ path, signedUrl: data.signedUrl, type: wedding.photos[i].type });
+   }
+ 
+-  // 3) Create the wedding + events atomically via the publish_wedding() database function
+-  //    (SECURITY DEFINER, executable by anon, validates all input). It re-checks slug uniqueness and
+-  //    appends -2, -3… if another request took the slug in the meantime. Returns the final slug.
+-  const { data: finalSlug, error: rpcError } = await supabase.rpc("publish_wedding", {
+-    p_slug: slug,
+-    p_names: names,
+-    p_event_date: date,
+-    p_venue: venue || null,
+-    p_story: story || null,
+-    p_song_url: songUrl,
+-    p_photo_paths: paths,
+-    p_events: events.map((e) => ({
+-      title: e.title,
+-      starts_at: e.starts_at,
+-      location: e.location,
+-      description: e.description,
+-    })),
++  const { photos: _photos, ...data } = wedding;
++  void _photos;
++  const ticket = signTicket({
++    slug,
++    paths: uploads.map((u) => u.path),
++    data,
++    exp: Math.floor(Date.now() / 1000) + TICKET_TTL_SECONDS,
+   });
+-  if (rpcError || typeof finalSlug !== "string") {
+-    console.error("publish_wedding failed:", rpcError);
+-    return fail("Could not publish your wedding. Please try again.", 500);
+-  }
+ 
+-  return NextResponse.json({ slug: finalSlug });
++  return NextResponse.json({ slug, uploads, ticket });
+ }
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/components/RsvpForm.tsx wedding-ratelimit-draft/components/RsvpForm.tsx
+--- tribute-next/components/RsvpForm.tsx	2026-12-06 23:29:04.663796723 +0530
++++ wedding-ratelimit-draft/components/RsvpForm.tsx	2026-12-07 00:20:02.926808826 +0530
+@@ -2,6 +2,7 @@
+ 
+ import { useState } from "react";
+ import type { FormEvent } from "react";
++import TurnstileWidget, { turnstileConfigured } from "./TurnstileWidget";
+ 
+ export default function RsvpForm({ slug }: { slug: string }) {
+   const [name, setName] = useState("");
+@@ -13,6 +14,8 @@
+   const [emailInvalid, setEmailInvalid] = useState(false);
+   const [submitting, setSubmitting] = useState(false);
+   const [done, setDone] = useState(false);
++  const [captcha, setCaptcha] = useState<string | null>(null);
++  const [captchaReset, setCaptchaReset] = useState(0);
+   const [status, setStatus] = useState<{ kind: "none" | "ok" | "error"; message: string }>({
+     kind: "none",
+     message: "",
+@@ -29,6 +32,14 @@
+       setStatus({ kind: "none", message: "" });
+       return;
+     }
++    if (!turnstileConfigured) {
++      setStatus({ kind: "error", message: "Verification is not configured. // TODO: configure Turnstile keys" });
++      return;
++    }
++    if (!captcha) {
++      setStatus({ kind: "error", message: "Please complete the verification above and try again." });
++      return;
++    }
+     setSubmitting(true);
+     try {
+       const res = await fetch(`/api/weddings/${encodeURIComponent(slug)}/rsvp`, {
+@@ -40,6 +51,7 @@
+           attending: attending === "yes",
+           guest_count: Number(count) || 0,
+           message: message.trim(),
++          turnstileToken: captcha,
+         }),
+       });
+       const data: { error?: string } = await res.json().catch(() => ({}));
+@@ -53,6 +65,9 @@
+       });
+     } finally {
+       setSubmitting(false);
++      // Turnstile tokens are single-use: get a fresh one for the next attempt.
++      setCaptcha(null);
++      setCaptchaReset((n) => n + 1);
+     }
+   }
+ 
+@@ -122,6 +137,8 @@
+         <textarea id="rsvp-message" value={message} onChange={(e) => setMessage(e.target.value)} />
+       </div>
+ 
++      <TurnstileWidget onToken={setCaptcha} resetSignal={captchaReset} />
++
+       <button type="submit" className="generate" disabled={submitting || done}>
+         Send RSVP
+       </button>
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/components/TributeForm.tsx wedding-ratelimit-draft/components/TributeForm.tsx
+--- tribute-next/components/TributeForm.tsx	2026-12-06 23:29:41.808746325 +0530
++++ wedding-ratelimit-draft/components/TributeForm.tsx	2026-12-07 00:20:02.926664036 +0530
+@@ -3,6 +3,7 @@
+ import { useEffect, useMemo, useRef, useState } from "react";
+ import type { ChangeEvent, DragEvent, FormEvent, KeyboardEvent } from "react";
+ import { useRouter } from "next/navigation";
++import TurnstileWidget, { turnstileConfigured } from "./TurnstileWidget";
+ 
+ type NameRow = { id: number; value: string };
+ type EventRow = { id: number; title: string; when: string; location: string };
+@@ -18,6 +19,33 @@
+ 
+ const SUCCESS_MESSAGE = "Looking lovely. Your tribute is being prepared.";
+ 
++async function readJson<T>(res: Response): Promise<T & { error?: string }> {
++  try {
++    return await res.json();
++  } catch {
++    return {} as T & { error?: string }; // non-JSON response
++  }
++}
++
++/** PUT a file to a Supabase Storage signed upload URL (same wire format as supabase-js uploadToSignedUrl). */
++async function uploadToSignedUrl(signedUrl: string, file: File): Promise<void> {
++  let lastError = "";
++  for (let attempt = 0; attempt < 2; attempt++) {
++    try {
++      const body = new FormData();
++      body.append("cacheControl", "3600");
++      body.append("", file);
++      const res = await fetch(signedUrl, { method: "PUT", body });
++      if (res.ok) return;
++      lastError = `HTTP ${res.status}`;
++      if (res.status === 400 || res.status === 403 || res.status === 413) break; // not retryable
++    } catch (e) {
++      lastError = e instanceof Error ? e.message : "network error";
++    }
++  }
++  throw new Error(`Could not upload "${file.name}" (${lastError}). Please try again.`);
++}
++
+ export default function TributeForm() {
+   const router = useRouter();
+   const fileInput = useRef<HTMLInputElement>(null);
+@@ -39,6 +67,8 @@
+     message: "",
+   });
+   const [submitting, setSubmitting] = useState(false);
++  const [captcha, setCaptcha] = useState<string | null>(null);
++  const [captchaReset, setCaptchaReset] = useState(0);
+ 
+   const previewUrls = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
+   useEffect(() => () => previewUrls.forEach((u) => URL.revokeObjectURL(u)), [previewUrls]);
+@@ -145,34 +175,56 @@
+       return;
+     }
+ 
++    if (!turnstileConfigured) {
++      setStatus({ kind: "error", message: "Verification is not configured. // TODO: configure Turnstile keys" });
++      return;
++    }
++    if (!captcha) {
++      setStatus({ kind: "error", message: "Please complete the verification above and try again." });
++      return;
++    }
++
+     setSubmitting(true);
+     setStatus({ kind: "ok", message: SUCCESS_MESSAGE });
+     try {
+-      const body = new FormData();
+-      cleanNames.forEach((n) => body.append("names", n));
+-      body.append("date", date);
+-      if (songValue) body.append("song", songValue);
+-      if (venue.trim()) body.append("venue", venue.trim());
+-      if (story.trim()) body.append("story", story.trim());
+-      body.append("events", JSON.stringify(cleanEvents));
+-      files.forEach((f) => body.append("photos", f, f.name));
+-
+-      const res = await fetch("/api/weddings", { method: "POST", body });
+-      let data: { slug?: string; error?: string } = {};
+-      try {
+-        data = await res.json();
+-      } catch {
+-        /* non-JSON response (e.g. platform body-size limit) */
++      // Step 1 — the server checks Turnstile + rate limit + validation, then returns signed upload URLs and a ticket.
++      const prepare = await fetch("/api/weddings", {
++        method: "POST",
++        headers: { "content-type": "application/json" },
++        body: JSON.stringify({
++          names: cleanNames,
++          date,
++          song: songValue || undefined,
++          venue: venue.trim() || undefined,
++          story: story.trim() || undefined,
++          events: cleanEvents,
++          photos: files.map((f) => ({ name: f.name, type: f.type, size: f.size })),
++          turnstileToken: captcha,
++        }),
++      });
++      const prepared = await readJson<{
++        slug?: string;
++        ticket?: string;
++        uploads?: { path: string; signedUrl: string }[];
++      }>(prepare);
++      if (!prepare.ok || !prepared.ticket || !prepared.uploads || prepared.uploads.length !== files.length) {
++        throw new Error(prepared.error || "Something went wrong. Please try again.");
+       }
+-      if (!res.ok || !data.slug) {
+-        throw new Error(
+-          data.error ||
+-            (res.status === 413
+-              ? "Your photos are too large to upload at once. Try fewer or smaller photos."
+-              : "Something went wrong. Please try again."),
+-        );
++
++      // Step 2 — photos go straight from the browser to Supabase Storage (not through Vercel's ~4.5 MB limit).
++      for (let i = 0; i < files.length; i++) {
++        await uploadToSignedUrl(prepared.uploads[i].signedUrl, files[i]);
+       }
+-      router.push(`/w/${data.slug}`);
++
++      // Step 3 — publish; the server verifies the signed ticket and that every photo arrived.
++      const fin = await fetch("/api/weddings/finalize", {
++        method: "POST",
++        headers: { "content-type": "application/json" },
++        body: JSON.stringify({ ticket: prepared.ticket }),
++      });
++      const done = await readJson<{ slug?: string }>(fin);
++      if (!fin.ok || !done.slug) throw new Error(done.error || "Something went wrong. Please try again.");
++      router.push(`/w/${done.slug}`);
+       // keep the loading state while navigating
+     } catch (err) {
+       setStatus({
+@@ -180,6 +232,9 @@
+         message: err instanceof Error ? err.message : "Something went wrong. Please try again.",
+       });
+       setSubmitting(false);
++      // Turnstile tokens are single-use: get a fresh one for the next attempt.
++      setCaptcha(null);
++      setCaptchaReset((n) => n + 1);
+     }
+   }
+ 
+@@ -388,6 +443,8 @@
+         <p className="error">Each event needs a title and a date and time.</p>
+       </div>
+ 
++      <TurnstileWidget onToken={setCaptcha} resetSignal={captchaReset} />
++
+       <button type="submit" className="generate" disabled={submitting} aria-busy={submitting}>
+         Generate my wedding site
+       </button>
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/components/TurnstileWidget.tsx wedding-ratelimit-draft/components/TurnstileWidget.tsx
+--- tribute-next/components/TurnstileWidget.tsx	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/components/TurnstileWidget.tsx	2026-12-07 00:20:02.915943420 +0530
+@@ -0,0 +1,94 @@
++"use client";
++
++import { useEffect, useRef } from "react";
++
++/**
++ * Cloudflare Turnstile widget (explicit rendering). Adds no styling of its own beyond a bottom margin that
++ * matches the form's field spacing; Cloudflare's iframe is the only visible element.
++ *
++ * - `onToken(token)` fires when a challenge is solved; `onToken(null)` when the token expires or errors.
++ * - Bump `resetSignal` after every submit attempt: tokens are single-use, so a new one is needed each time.
++ *
++ * // TODO: configure Turnstile — NEXT_PUBLIC_TURNSTILE_SITE_KEY (see .env.example)
++ */
++
++const SITE_KEY = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY ?? "";
++export const turnstileConfigured = !!SITE_KEY && !/^(your-|YOUR-)/.test(SITE_KEY);
++
++type TurnstileApi = {
++  render: (el: HTMLElement, opts: Record<string, unknown>) => string;
++  reset: (id?: string) => void;
++  remove: (id?: string) => void;
++};
++declare global {
++  interface Window {
++    turnstile?: TurnstileApi;
++  }
++}
++
++const SCRIPT_SRC = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
++let scriptPromise: Promise<TurnstileApi> | undefined;
++
++function loadTurnstile(): Promise<TurnstileApi> {
++  if (window.turnstile) return Promise.resolve(window.turnstile);
++  scriptPromise ??= new Promise<TurnstileApi>((resolve, reject) => {
++    const s = document.createElement("script");
++    s.src = SCRIPT_SRC;
++    s.async = true;
++    s.defer = true;
++    s.onload = () => (window.turnstile ? resolve(window.turnstile) : reject(new Error("Turnstile unavailable")));
++    s.onerror = () => {
++      scriptPromise = undefined;
++      reject(new Error("Could not load Turnstile"));
++    };
++    document.head.appendChild(s);
++  });
++  return scriptPromise;
++}
++
++export default function TurnstileWidget({
++  onToken,
++  resetSignal = 0,
++}: {
++  onToken: (token: string | null) => void;
++  resetSignal?: number;
++}) {
++  const box = useRef<HTMLDivElement>(null);
++  const widgetId = useRef<string | undefined>(undefined);
++  const cb = useRef(onToken);
++  cb.current = onToken;
++
++  useEffect(() => {
++    if (!turnstileConfigured) {
++      console.error("NEXT_PUBLIC_TURNSTILE_SITE_KEY is not set // TODO: configure Turnstile");
++      return;
++    }
++    let cancelled = false;
++    loadTurnstile()
++      .then((api) => {
++        if (cancelled || !box.current) return;
++        widgetId.current = api.render(box.current, {
++          sitekey: SITE_KEY,
++          size: "flexible",
++          callback: (t: string) => cb.current(t),
++          "expired-callback": () => cb.current(null),
++          "error-callback": () => cb.current(null),
++        });
++      })
++      .catch((e) => console.error(e));
++    return () => {
++      cancelled = true;
++      if (widgetId.current) window.turnstile?.remove(widgetId.current);
++      widgetId.current = undefined;
++    };
++  }, []);
++
++  useEffect(() => {
++    if (resetSignal > 0 && widgetId.current) {
++      cb.current(null);
++      window.turnstile?.reset(widgetId.current);
++    }
++  }, [resetSignal]);
++
++  return <div ref={box} style={{ marginBottom: 16 }} />;
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/lib/client-ip.ts wedding-ratelimit-draft/lib/client-ip.ts
+--- tribute-next/lib/client-ip.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/lib/client-ip.ts	2026-12-07 00:18:53.380182681 +0530
+@@ -0,0 +1,47 @@
++import { createHmac } from "node:crypto";
++import { isIP } from "node:net";
++
++/**
++ * Client IP for rate limiting.
++ *
++ * On Vercel, `x-real-ip` and `x-forwarded-for` are set by the platform from the real TCP peer
++ * (client-sent values are overwritten), so they can be trusted there. On any OTHER host or proxy,
++ * these headers are client-controlled and per-IP limits become trivially bypassable — only deploy
++ * behind a proxy that sets them. Locally there are no such headers; everything shares the "unknown" bucket.
++ */
++export function getClientIp(headers: Headers): string {
++  const candidates = [headers.get("x-real-ip"), headers.get("x-forwarded-for")?.split(",")[0]];
++  for (const c of candidates) {
++    const ip = c?.trim();
++    if (ip && isIP(ip)) return normaliseIp(ip);
++  }
++  return "unknown";
++}
++
++/** IPv4-mapped IPv6 -> IPv4; other IPv6 -> its /64 prefix (one subscriber can rotate the lower 64 bits freely). */
++export function normaliseIp(ip: string): string {
++  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
++  if (mapped) return mapped[1];
++  if (isIP(ip) !== 6) return ip;
++  const groups = expandIpv6(ip);
++  return groups.slice(0, 4).join(":") + "::/64";
++}
++
++function expandIpv6(ip: string): string[] {
++  const noZone = ip.split("%")[0].toLowerCase();
++  const [head, tail] = noZone.split("::");
++  const h = head ? head.split(":") : [];
++  const t = tail !== undefined && tail ? tail.split(":") : [];
++  const missing = 8 - h.length - t.length;
++  const all = tail === undefined ? h : [...h, ...Array(Math.max(missing, 0)).fill("0"), ...t];
++  return all.map((g) => g.replace(/^0+(?=.)/, "").padStart(4, "0"));
++}
++
++/**
++ * Keyed hash of the IP (HMAC-SHA256, hex). The raw IP is never stored. A keyed hash (not a plain SHA-256)
++ * because the IPv4 space is small enough to brute-force an unkeyed hash from a leaked table.
++ * `secret` should be server-only (RATE_LIMIT_SALT, falling back to the service-role key).
++ */
++export function hashIp(ip: string, secret: string): string {
++  return createHmac("sha256", secret).update(`rl-ip:${ip}`).digest("hex");
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/lib/http.ts wedding-ratelimit-draft/lib/http.ts
+--- tribute-next/lib/http.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/lib/http.ts	2026-12-07 00:19:36.981462608 +0530
+@@ -0,0 +1,26 @@
++import { NextResponse } from "next/server";
++
++export function fail(error: string, status = 400) {
++  return NextResponse.json({ error }, { status });
++}
++
++/** Reads a JSON body with a hard size cap (checked on content-length AND on the actual text). */
++export async function readJson(
++  req: Request,
++  maxBytes: number,
++): Promise<{ ok: true; value: unknown } | { ok: false; status: number; error: string }> {
++  const declared = Number(req.headers.get("content-length") ?? 0);
++  if (declared > maxBytes) return { ok: false, status: 413, error: "Request is too large." };
++  let raw: string;
++  try {
++    raw = await req.text();
++  } catch {
++    return { ok: false, status: 400, error: "Invalid request." };
++  }
++  if (raw.length > maxBytes) return { ok: false, status: 413, error: "Request is too large." };
++  try {
++    return { ok: true, value: JSON.parse(raw) };
++  } catch {
++    return { ok: false, status: 400, error: "Invalid request." };
++  }
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/lib/rate-limit.ts wedding-ratelimit-draft/lib/rate-limit.ts
+--- tribute-next/lib/rate-limit.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/lib/rate-limit.ts	2026-12-07 00:22:35.655272862 +0530
+@@ -0,0 +1,94 @@
++import "server-only";
++import { getAdminClient, getServiceRoleKey, isAdminConfigured } from "./supabase-admin";
++import { getClientIp, hashIp } from "./client-ip";
++
++/**
++ * Per-IP fixed-window rate limiting, backed by Postgres (public.rate_limits + check_rate_limit(),
++ * see supabase/migrations/002_rate_limits.sql) and called through the service-role client.
++ *
++ * Interface: `await rateLimit(req, { scope, limit, windowSeconds })` -> { allowed }.
++ * Change the numbers in RATE_LIMITS below; nothing else needs to change.
++ */
++
++export const RATE_LIMITS = {
++  /** POST /api/weddings — 3 publishes per IP per hour */
++  publish: { limit: 3, windowSeconds: 60 * 60 },
++  /** POST /api/weddings/[slug]/rsvp — 5 RSVPs per IP per hour, per wedding slug */
++  rsvp: { limit: 5, windowSeconds: 60 * 60 },
++} as const;
++
++export type RateLimitResult = { allowed: boolean };
++export type RateLimitOptions = { scope: string; limit: number; windowSeconds: number };
++
++/**
++ * FAIL-CLOSED (default, production): if the counter store errors (DB down, migration not run, bad key),
++ * the request is REFUSED with a 503 by the route. Reason: this protects write endpoints from abuse and an
++ * outage should not silently turn the protection off. Set RATE_LIMIT_FAIL_OPEN=true to flip this (not recommended).
++ */
++export class RateLimitUnavailableError extends Error {}
++
++// ------------------------------------------------------------------ Postgres store (production)
++async function checkPostgres(hash: string, o: RateLimitOptions): Promise<boolean> {
++  const { data, error } = await getAdminClient().rpc("check_rate_limit", {
++    p_key: hash,
++    p_scope: o.scope,
++    p_limit: o.limit,
++    p_window_seconds: o.windowSeconds,
++  });
++  if (error || typeof data !== "boolean") {
++    throw new RateLimitUnavailableError(error?.message ?? "unexpected check_rate_limit response");
++  }
++  return data;
++}
++
++// ------------------------------------------------------------------ in-memory store (LOCAL DEV ONLY)
++/**
++ * LOCAL DEV FALLBACK ONLY. Used when NODE_ENV !== "production" AND Supabase isn't configured.
++ * Counters live in one process: on Vercel each serverless instance has its own map and it resets on cold
++ * start, so this provides NO real protection there. It is never used in production builds.
++ */
++export function createMemoryStore(now: () => number = Date.now) {
++  const hits = new Map<string, { count: number; expiresAt: number }>();
++  return {
++    check(hash: string, o: RateLimitOptions): boolean {
++      const k = `${o.scope}|${hash}`;
++      const t = now();
++      for (const [key, v] of hits) if (v.expiresAt <= t) hits.delete(key); // keep the map small
++      const cur = hits.get(k);
++      if (!cur) {
++        hits.set(k, { count: 1, expiresAt: t + o.windowSeconds * 1000 });
++        return o.limit >= 1;
++      }
++      cur.count += 1;
++      return cur.count <= o.limit;
++    },
++    clear: () => hits.clear(),
++  };
++}
++const devStore = createMemoryStore();
++
++// ------------------------------------------------------------------ public API
++function hashSecret(): string {
++  return process.env.RATE_LIMIT_SALT || getServiceRoleKey();
++}
++
++/** Counts one hit for (client IP, scope) and reports whether it is within the limit. */
++export async function rateLimit(req: Request, o: RateLimitOptions): Promise<RateLimitResult> {
++  const ip = getClientIp(req.headers);
++
++  if (!isAdminConfigured()) {
++    if (process.env.NODE_ENV === "production") {
++      throw new RateLimitUnavailableError("Supabase service role is not configured"); // fail closed
++    }
++    // LOCAL DEV ONLY (see createMemoryStore). Hash with a fixed dev key; nothing is persisted.
++    return { allowed: devStore.check(hashIp(ip, "dev-only-not-a-secret"), o) };
++  }
++
++  try {
++    return { allowed: await checkPostgres(hashIp(ip, hashSecret()), o) };
++  } catch (e) {
++    console.error("Rate limiter unavailable:", e);
++    if (process.env.RATE_LIMIT_FAIL_OPEN === "true") return { allowed: true };
++    throw e instanceof RateLimitUnavailableError ? e : new RateLimitUnavailableError(String(e));
++  }
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/lib/supabase-admin.ts wedding-ratelimit-draft/lib/supabase-admin.ts
+--- tribute-next/lib/supabase-admin.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/lib/supabase-admin.ts	2026-12-07 00:18:53.379181486 +0530
+@@ -0,0 +1,57 @@
++import "server-only";
++import { createClient, type SupabaseClient } from "@supabase/supabase-js";
++
++/**
++ * SERVER-ONLY Supabase client using the service-role key (bypasses RLS).
++ *
++ *  - `import "server-only"` makes the build fail if this file is ever imported from a Client Component.
++ *  - The key comes from SUPABASE_SERVICE_ROLE_KEY — never prefix it with NEXT_PUBLIC_, never commit it.
++ *    (Supabase's newer "secret" API key, sb_secret_…, works here too.)
++ *  - Only the API routes (app/api/**) and lib/rate-limit.ts use it. The public page keeps using the
++ *    read-only anon client from lib/supabase.ts.
++ */
++
++const PLACEHOLDER = /YOUR-PROJECT-REF|your-service-role-key-here|your-anon-key-here/;
++
++export class AdminNotConfiguredError extends Error {
++  constructor(name: string) {
++    super(
++      `Supabase is not configured: set ${name} (see .env.example). // TODO: configure Supabase credentials`,
++    );
++    this.name = "AdminNotConfiguredError";
++  }
++}
++
++function required(name: string): string {
++  const v = process.env[name];
++  if (!v || PLACEHOLDER.test(v)) throw new AdminNotConfiguredError(name);
++  return v;
++}
++
++/** True when both the URL and the service-role key look like real values (does not validate them). */
++export function isAdminConfigured(): boolean {
++  try {
++    required("NEXT_PUBLIC_SUPABASE_URL");
++    required("SUPABASE_SERVICE_ROLE_KEY");
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++/** The raw service-role key, for deriving HMAC subkeys (ticket signing, IP hashing). Never send it anywhere. */
++export function getServiceRoleKey(): string {
++  return required("SUPABASE_SERVICE_ROLE_KEY");
++}
++
++let admin: SupabaseClient | undefined;
++
++/** Lazily created so `next build` works with placeholder env. Throws AdminNotConfiguredError if unset. */
++export function getAdminClient(): SupabaseClient {
++  if (!admin) {
++    admin = createClient(required("NEXT_PUBLIC_SUPABASE_URL"), required("SUPABASE_SERVICE_ROLE_KEY"), {
++      auth: { persistSession: false, autoRefreshToken: false },
++    });
++  }
++  return admin;
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/lib/ticket.ts wedding-ratelimit-draft/lib/ticket.ts
+--- tribute-next/lib/ticket.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/lib/ticket.ts	2026-12-07 00:18:53.383339984 +0530
+@@ -0,0 +1,53 @@
++import "server-only";
++import { createHmac, timingSafeEqual } from "node:crypto";
++import { getServiceRoleKey } from "./supabase-admin";
++import type { ValidWedding } from "./validate";
++
++/**
++ * Publish ticket: a signed, short-lived token issued by POST /api/weddings (after Turnstile, rate limit and
++ * validation) and redeemed by POST /api/weddings/finalize. It carries the already-validated wedding data and
++ * the exact storage paths the browser was allowed to upload, so the finalize step needs no captcha and cannot
++ * be used to publish anything the first step did not approve.
++ *
++ * HMAC-SHA256 keyed with a subkey derived from SUPABASE_SERVICE_ROLE_KEY (server-only). The payload is signed,
++ * not encrypted — it only contains what the user themselves submitted.
++ */
++
++export const TICKET_TTL_SECONDS = 30 * 60;
++
++export type TicketPayload = {
++  slug: string;
++  paths: string[];
++  data: Omit<ValidWedding, "photos">;
++  exp: number; // unix seconds
++};
++
++const b64 = (b: Buffer | string) => Buffer.from(b).toString("base64url");
++
++function subkey(secret: string): Buffer {
++  return createHmac("sha256", secret).update("publish-ticket-v1").digest();
++}
++
++export function signTicket(p: TicketPayload, secret = getServiceRoleKey()): string {
++  const body = b64(JSON.stringify(p));
++  const sig = b64(createHmac("sha256", subkey(secret)).update(body).digest());
++  return `${body}.${sig}`;
++}
++
++export function verifyTicket(token: unknown, secret = getServiceRoleKey(), nowSeconds = Math.floor(Date.now() / 1000)):
++  | { ok: true; payload: TicketPayload }
++  | { ok: false } {
++  if (typeof token !== "string" || token.length > 200_000) return { ok: false };
++  const [body, sig, extra] = token.split(".");
++  if (!body || !sig || extra !== undefined) return { ok: false };
++  const expected = createHmac("sha256", subkey(secret)).update(body).digest();
++  const given = Buffer.from(sig, "base64url");
++  if (given.length !== expected.length || !timingSafeEqual(given, expected)) return { ok: false };
++  try {
++    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as TicketPayload;
++    if (typeof payload.exp !== "number" || payload.exp < nowSeconds) return { ok: false };
++    return { ok: true, payload };
++  } catch {
++    return { ok: false };
++  }
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/lib/turnstile.ts wedding-ratelimit-draft/lib/turnstile.ts
+--- tribute-next/lib/turnstile.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/lib/turnstile.ts	2026-12-07 00:18:53.381166922 +0530
+@@ -0,0 +1,49 @@
++import "server-only";
++
++/**
++ * Cloudflare Turnstile server-side verification.
++ * https://developers.cloudflare.com/turnstile/get-started/server-side-validation/
++ *
++ * Tokens are single-use, expire after 300 s and MUST be verified server-side; the widget alone proves nothing.
++ * Fails CLOSED: a missing/placeholder secret or a Cloudflare outage rejects the request rather than skipping the check.
++ *
++ * // TODO: configure Turnstile — set TURNSTILE_SECRET_KEY (server) and NEXT_PUBLIC_TURNSTILE_SITE_KEY (browser).
++ */
++
++const VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
++const PLACEHOLDER = /^(your-|YOUR-|changeme)/;
++
++export type TurnstileResult =
++  | { ok: true }
++  | { ok: false; status: 400 | 403 | 500 | 503; error: string };
++
++export async function verifyTurnstile(token: unknown, remoteIp: string): Promise<TurnstileResult> {
++  const secret = process.env.TURNSTILE_SECRET_KEY;
++  if (!secret || PLACEHOLDER.test(secret)) {
++    console.error("TURNSTILE_SECRET_KEY is not configured");
++    return { ok: false, status: 500, error: "Verification is not configured. // TODO: configure Turnstile keys" };
++  }
++  if (typeof token !== "string" || !token || token.length > 2048) {
++    return { ok: false, status: 400, error: "Please complete the verification and try again." };
++  }
++
++  const body = new URLSearchParams({ secret, response: token });
++  if (remoteIp && remoteIp !== "unknown") body.set("remoteip", remoteIp);
++
++  try {
++    const res = await fetch(VERIFY_URL, {
++      method: "POST",
++      body,
++      signal: AbortSignal.timeout(5000),
++      cache: "no-store",
++    });
++    if (!res.ok) throw new Error(`siteverify HTTP ${res.status}`);
++    const data = (await res.json()) as { success?: boolean; "error-codes"?: string[] };
++    if (data.success === true) return { ok: true };
++    console.warn("Turnstile rejected:", data["error-codes"]);
++    return { ok: false, status: 403, error: "Verification failed. Please try again." };
++  } catch (e) {
++    console.error("Turnstile verification unavailable:", e);
++    return { ok: false, status: 503, error: "Could not verify you right now. Please try again in a moment." };
++  }
++}
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/lib/validate.ts wedding-ratelimit-draft/lib/validate.ts
+--- tribute-next/lib/validate.ts	2026-12-06 23:28:45.335754280 +0530
++++ wedding-ratelimit-draft/lib/validate.ts	2026-12-07 00:18:20.705858251 +0530
+@@ -1,3 +1,79 @@
++/**
++ * Server-side input validation for the publish + RSVP routes.
++ *
++ * Hand-written on purpose (no zod): the rules are small, the repo stays dependency-light, and every
++ * limit lives in one place. These checks run BEFORE any rate-limit increment or database/storage
++ * write, and are intentionally a little stricter than the database CHECK constraints
++ * (e.g. names <= 80 chars here vs <= 100 in SQL), which stay as the last line of defence.
++ *
++ * No imports: this module is pure so it can be unit-tested with `npm run test:lib`.
++ */
++
++export type Result<T> = { ok: true; value: T } | { ok: false; error: string };
++const ok = <T>(value: T): Result<T> => ({ ok: true, value });
++const bad = <T = never>(error: string): Result<T> => ({ ok: false, error });
++
++// ------------------------------------------------------------------ limits (single source of truth)
++export const LIMITS = {
++  slugMax: 90,
++  namesMax: 10,
++  nameMax: 80,
++  venueMax: 200,
++  storyMax: 5000,
++  songUrlMax: 2000,
++  eventsMax: 30,
++  eventTitleMax: 150,
++  eventLocationMax: 200,
++  eventDescriptionMax: 1000,
++  photosMax: 20,
++  photoBytesMax: 10 * 1024 * 1024, // matches the bucket's file_size_limit
++  guestNameMax: 200,
++  emailMax: 254,
++  messageMax: 2000,
++  guestCountMax: 20,
++} as const;
++
++export const ALLOWED_IMAGE_TYPES = [
++  "image/jpeg",
++  "image/png",
++  "image/webp",
++  "image/gif",
++  "image/heic",
++  "image/heif",
++  "image/avif",
++] as const; // matches allowed_mime_types on the bucket in schema.sql
++
++export const SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
++export const PHOTO_PATH_RE = /^[a-z0-9]+(-[a-z0-9]+)*\/[0-9]+-[A-Za-z0-9._-]{1,80}$/;
++const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
++
++// C0 control chars + DEL (NUL would make Postgres reject the whole statement). Line breaks/tabs
++// are allowed only in multi-line fields.
++// eslint-disable-next-line no-control-regex
++const CTRL_SINGLE = /[\u0000-\u001f\u007f]/;
++// eslint-disable-next-line no-control-regex
++const CTRL_MULTI = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
++
++// ------------------------------------------------------------------ primitives
++export function isValidSlug(v: unknown): v is string {
++  return typeof v === "string" && v.length > 0 && v.length <= LIMITS.slugMax && SLUG_RE.test(v);
++}
++
++export function isValidPhotoPath(v: unknown): v is string {
++  return typeof v === "string" && PHOTO_PATH_RE.test(v);
++}
++
++/** Trimmed string within [min, max] with no control characters. Missing optional (min 0) -> "". */
++function text(v: unknown, label: string, min: number, max: number, multiline = false): Result<string> {
++  if (v === undefined || v === null) return min === 0 ? ok("") : bad(`${label} is required.`);
++  if (typeof v !== "string") return bad(`${label} is invalid.`);
++  const s = v.trim();
++  if ((multiline ? CTRL_MULTI : CTRL_SINGLE).test(s)) return bad(`${label} contains invalid characters.`);
++  if (s.length < min) return bad(`${label} is required.`);
++  if (s.length > max) return bad(`${label} must be ${max.toLocaleString("en-GB")} characters or fewer.`);
++  return ok(s);
++}
++
+ export function isHttpUrl(v: string): string | null {
+   try {
+     const u = new URL(v);
+@@ -8,13 +84,192 @@
+   }
+ }
+ 
++/** Real calendar date, "YYYY-MM-DD", years 1900–2100. */
+ export function isIsoDate(v: string): boolean {
+-  return /^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v));
++  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
++  if (!m) return false;
++  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
++  if (y < 1900 || y > 2100) return false;
++  const dt = new Date(Date.UTC(y, mo - 1, d));
++  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+ }
+ 
+-/** "YYYY-MM-DDTHH:mm" (datetime-local) -> timestamptz string, stored as wall-clock time (UTC offset +00). */
++/**
++ * Event time -> timestamptz string.
++ *  - "YYYY-MM-DDTHH:mm[:ss]"  (datetime-local): stored as wall-clock time at +00:00 (unchanged behaviour).
++ *  - "YYYY-MM-DDTHH:mm[:ss[.fff]]Z" or with a "+hh:mm" offset: kept with its offset.
++ */
+ export function wallClockToTimestamptz(v: string): string | null {
+-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2})?$/.exec(v);
+-  if (!m || Number.isNaN(Date.parse(`${m[1]}T${m[2]}:00Z`))) return null;
+-  return `${m[1]}T${m[2]}:00+00:00`;
++  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(v);
++  if (!m || !isIsoDate(m[1])) return null;
++  const [h, mi, s] = [Number(m[2]), Number(m[3]), Number(m[4] ?? 0)];
++  if (h > 23 || mi > 59 || s > 59) return null;
++  let offset = "+00:00";
++  if (m[5] && m[5] !== "Z") {
++    if (Number(m[5].slice(1, 3)) > 14 || Number(m[5].slice(4, 6)) > 59) return null;
++    offset = m[5];
++  }
++  return `${m[1]}T${m[2]}:${m[3]}:${String(s).padStart(2, "0")}${offset}`;
++}
++
++// ------------------------------------------------------------------ publish
++export type ValidEvent = { title: string; starts_at: string; location: string | null; description: string | null };
++export type PhotoMeta = { name: string; type: string; size: number };
++
++export type ValidWedding = {
++  names: string[];
++  date: string;
++  venue: string | null;
++  story: string | null;
++  song_url: string | null;
++  events: ValidEvent[];
++  photos: PhotoMeta[];
++};
++
++function asRecord(v: unknown): Record<string, unknown> | null {
++  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
++}
++
++/** Validates the JSON body of POST /api/weddings (metadata + file descriptors; the files themselves are not sent). */
++export function validatePublishBody(raw: unknown): Result<ValidWedding> {
++  const b = asRecord(raw);
++  if (!b) return bad("Invalid request.");
++
++  // names: array of 1–10 trimmed strings, 1–80 chars. Blank rows (the form's empty extra inputs) are dropped.
++  if (!Array.isArray(b.names)) return bad("Please enter at least one name.");
++  if (b.names.length > LIMITS.namesMax * 2) return bad(`Please use at most ${LIMITS.namesMax} names.`);
++  const names: string[] = [];
++  for (const n of b.names) {
++    if (typeof n !== "string") return bad("Names are invalid.");
++    const r = text(n, "Name", 0, LIMITS.nameMax);
++    if (!r.ok) return bad(r.error);
++    if (r.value) names.push(r.value);
++  }
++  if (!names.length) return bad("Please enter at least one name.");
++  if (names.length > LIMITS.namesMax) return bad(`Please use at most ${LIMITS.namesMax} names.`);
++
++  const date = typeof b.date === "string" ? b.date.trim() : "";
++  if (!isIsoDate(date)) return bad("Please choose a valid date.");
++
++  const venue = text(b.venue, "Venue", 0, LIMITS.venueMax);
++  if (!venue.ok) return bad(venue.error);
++  const story = text(b.story, "Your story", 0, LIMITS.storyMax, true);
++  if (!story.ok) return bad(story.error);
++
++  let songUrl: string | null = null;
++  const songRaw = text(b.song, "Song link", 0, LIMITS.songUrlMax);
++  if (!songRaw.ok) return bad(songRaw.error);
++  if (songRaw.value) {
++    songUrl = isHttpUrl(songRaw.value);
++    if (!songUrl || songUrl.length > LIMITS.songUrlMax) return bad("That doesn't look like a valid link.");
++  }
++
++  // events: array (<= 30) of { title, when | starts_at, location?, description? }
++  const events: ValidEvent[] = [];
++  if (b.events !== undefined && b.events !== null) {
++    if (!Array.isArray(b.events)) return bad("Invalid events.");
++    if (b.events.length > LIMITS.eventsMax) return bad(`Please add at most ${LIMITS.eventsMax} events.`);
++    for (const item of b.events) {
++      const e = asRecord(item);
++      if (!e) return bad("Invalid events.");
++      const title = text(e.title, "Event title", 1, LIMITS.eventTitleMax);
++      if (!title.ok) return bad("Each event needs a title (150 characters or fewer).");
++      const whenRaw = typeof e.when === "string" ? e.when : e.starts_at;
++      const startsAt = typeof whenRaw === "string" ? wallClockToTimestamptz(whenRaw.trim()) : null;
++      if (!startsAt) return bad("Each event needs a valid date and time.");
++      const location = text(e.location, "Event location", 0, LIMITS.eventLocationMax);
++      const description = text(e.description, "Event description", 0, LIMITS.eventDescriptionMax, true);
++      if (!location.ok || !description.ok) return bad("An event's details are too long.");
++      events.push({
++        title: title.value,
++        starts_at: startsAt,
++        location: location.value || null,
++        description: description.value || null,
++      });
++    }
++  }
++
++  // photos: descriptors of the files the browser will upload directly to Storage via signed URLs.
++  if (!Array.isArray(b.photos) || b.photos.length === 0) return bad("Please add at least one photo.");
++  if (b.photos.length > LIMITS.photosMax) return bad(`Please upload at most ${LIMITS.photosMax} photos.`);
++  const photos: PhotoMeta[] = [];
++  for (const item of b.photos) {
++    const p = asRecord(item);
++    if (!p) return bad("Invalid photos.");
++    const name = typeof p.name === "string" ? p.name : "";
++    const type = typeof p.type === "string" ? p.type.toLowerCase() : "";
++    const size = p.size;
++    if (name.length > 500) return bad("A photo's file name is too long.");
++    if (!(ALLOWED_IMAGE_TYPES as readonly string[]).includes(type)) {
++      return bad("Only JPG, PNG, WebP, GIF, HEIC or AVIF images can be uploaded.");
++    }
++    if (typeof size !== "number" || !Number.isInteger(size) || size <= 0) return bad("Invalid photo size.");
++    if (size > LIMITS.photoBytesMax) return bad(`"${name.slice(0, 60)}" is larger than 10 MB.`);
++    photos.push({ name, type, size });
++  }
++
++  return ok({
++    names,
++    date,
++    venue: venue.value || null,
++    story: story.value || null,
++    song_url: songUrl,
++    events,
++    photos,
++  });
++}
++
++/** Storage-safe file name (same rules as the original route): [A-Za-z0-9._-], <= 80 chars. */
++export function safeFilename(name: string): string {
++  const cleaned = name
++    .normalize("NFKD")
++    .replace(/[\u0300-\u036f]/g, "")
++    .replace(/[^a-zA-Z0-9._-]+/g, "-")
++    .replace(/^[-.]+/, "")
++    .slice(-80)
++    .replace(/^[-.]+/, "");
++  return cleaned || "photo";
++}
++
++/** `<slug>/<index>-<filename>` — always passes PHOTO_PATH_RE for a valid slug. */
++export function buildPhotoPath(slug: string, index: number, fileName: string): string {
++  return `${slug}/${index}-${safeFilename(fileName)}`;
++}
++
++// ------------------------------------------------------------------ RSVP
++export type ValidRsvp = {
++  guest_name: string;
++  email: string | null;
++  attending: boolean;
++  guest_count: number;
++  message: string | null;
++};
++
++export function validateRsvpBody(raw: unknown): Result<ValidRsvp> {
++  const b = asRecord(raw);
++  if (!b) return bad("Invalid request.");
++
++  const guestName = text(b.guest_name, "Name", 1, LIMITS.guestNameMax);
++  if (!guestName.ok) return bad("Please enter your name.");
++
++  const email = text(b.email, "Email", 0, LIMITS.emailMax);
++  if (!email.ok || (email.value && !EMAIL_RE.test(email.value))) return bad("That doesn't look like a valid email.");
++
++  if (typeof b.attending !== "boolean") return bad("Please tell us if you can make it.");
++
++  const countRaw = b.guest_count === undefined || b.guest_count === null ? 1 : b.guest_count;
++  if (typeof countRaw !== "number" || !Number.isInteger(countRaw) || countRaw < 0 || countRaw > LIMITS.guestCountMax) {
++    return bad(`Guest count must be between 0 and ${LIMITS.guestCountMax}.`);
++  }
++
++  const message = text(b.message, "Your message", 0, LIMITS.messageMax, true);
++  if (!message.ok) return bad("Your message is too long or contains invalid characters.");
++
++  return ok({
++    guest_name: guestName.value,
++    email: email.value || null,
++    attending: b.attending,
++    guest_count: b.attending ? countRaw : 0,
++    message: message.value || null,
++  });
+ }
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/package.json wedding-ratelimit-draft/package.json
+--- tribute-next/package.json	2026-12-06 23:32:41.733142086 +0530
++++ wedding-ratelimit-draft/package.json	2026-12-07 00:20:13.945311212 +0530
+@@ -6,18 +6,21 @@
+     "dev": "next dev",
+     "build": "next build",
+     "start": "next start",
+-    "lint": "tsc --noEmit"
++    "lint": "tsc --noEmit",
++    "test:lib": "tsx --conditions=react-server scripts/test-lib.ts"
+   },
+   "dependencies": {
+     "@supabase/supabase-js": "^2.120.0",
+     "next": "^16.5.0",
+     "react": "^19.3.1",
+-    "react-dom": "^19.3.1"
++    "react-dom": "^19.3.1",
++    "server-only": "^0.0.1"
+   },
+   "devDependencies": {
+     "@types/node": "^22.20.7",
+     "@types/react": "^19.3.3",
+     "@types/react-dom": "^19.3.0",
++    "tsx": "^4.23.15",
+     "typescript": "^5.9.3"
+   },
+   "engines": {
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/scripts/test-lib.ts wedding-ratelimit-draft/scripts/test-lib.ts
+--- tribute-next/scripts/test-lib.ts	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/scripts/test-lib.ts	2026-12-07 00:20:48.869245748 +0530
+@@ -0,0 +1,149 @@
++/* Quick unit tests for validators, IP handling, memory limiter and tickets.  Run: npm run test:lib */
++import assert from "node:assert/strict";
++import {
++  buildPhotoPath, isIsoDate, isValidPhotoPath, isValidSlug, validatePublishBody, validateRsvpBody,
++  wallClockToTimestamptz, PHOTO_PATH_RE,
++} from "../lib/validate";
++import { getClientIp, hashIp, normaliseIp } from "../lib/client-ip";
++import { createMemoryStore } from "../lib/rate-limit";
++import { signTicket, verifyTicket } from "../lib/ticket";
++
++let n = 0;
++const t = (name: string, fn: () => void) => { fn(); n++; console.log("  ok –", name); };
++
++const goodPublish = () => ({
++  names: ["Ananya", " Rohan ", ""], date: "2027-02-14", venue: "Taj", story: "Hi\nthere",
++  song: "https://youtu.be/x", events: [{ title: "Ceremony", when: "2027-02-14T10:30", location: "Hall" }],
++  photos: [{ name: "IMG 1.JPG", type: "image/jpeg", size: 1000 }],
++});
++const rejectsPublish = (patch: Record<string, unknown>) =>
++  assert.equal(validatePublishBody({ ...goodPublish(), ...patch }).ok, false, JSON.stringify(patch).slice(0, 80));
++
++console.log("validators");
++t("slug", () => {
++  for (const s of ["a", "lash-ananya-rohan", "a1-b2"]) assert.ok(isValidSlug(s), s);
++  for (const s of ["", "-a", "a-", "a--b", "A", "a_b", "a/b", "a".repeat(91), "../x", 5]) assert.ok(!isValidSlug(s), String(s));
++  assert.ok(isValidSlug("a".repeat(90)));
++});
++t("photo path", () => {
++  assert.ok(isValidPhotoPath("lash-a-r/0-IMG_1.jpg"));
++  for (const p of ["a/b.jpg", "A/0-x.jpg", "a/0-", "a/0-x/y", "a/0-" + "x".repeat(81), "a/../0-x", "../a/0-x.jpg", "a/-1-x.jpg", "a/0-x y.jpg"]) assert.ok(!isValidPhotoPath(p), p);
++  assert.ok(PHOTO_PATH_RE.test(buildPhotoPath("a-b", 3, "My Photo (1).JPG")));
++  assert.ok(PHOTO_PATH_RE.test(buildPhotoPath("a-b", 0, "日本語.png")));
++  assert.ok(PHOTO_PATH_RE.test(buildPhotoPath("a-b", 0, "../../etc/passwd")));
++});
++t("dates + event times", () => {
++  assert.ok(isIsoDate("2027-02-14")); assert.ok(!isIsoDate("2027-02-30")); assert.ok(!isIsoDate("27-02-14")); assert.ok(!isIsoDate("2027-13-01"));
++  assert.equal(wallClockToTimestamptz("2027-02-14T10:30"), "2027-02-14T10:30:00+00:00");
++  assert.equal(wallClockToTimestamptz("2027-02-14T10:30:15Z"), "2027-02-14T10:30:15+00:00");
++  assert.equal(wallClockToTimestamptz("2027-02-14T10:30:00+05:30"), "2027-02-14T10:30:00+05:30");
++  for (const v of ["2027-02-14", "2027-02-14T25:00", "2027-02-30T10:00", "2027-02-14T10:60", "nope", "2027-02-14T10:30+99:00"]) assert.equal(wallClockToTimestamptz(v), null, v);
++});
++t("publish: happy path + normalisation", () => {
++  const r = validatePublishBody(goodPublish());
++  assert.ok(r.ok); if (!r.ok) return;
++  assert.deepEqual(r.value.names, ["Ananya", "Rohan"]);
++  assert.equal(r.value.events[0].starts_at, "2027-02-14T10:30:00+00:00");
++  assert.equal(r.value.song_url, "https://youtu.be/x");
++  const min = validatePublishBody({ names: ["A"], date: "2027-02-14", photos: [{ name: "a.png", type: "image/png", size: 1 }] });
++  assert.ok(min.ok);
++});
++t("publish: names", () => {
++  rejectsPublish({ names: [] }); rejectsPublish({ names: ["", "  "] }); rejectsPublish({ names: "Ann" });
++  rejectsPublish({ names: [5] }); rejectsPublish({ names: ["x".repeat(81)] }); rejectsPublish({ names: ["a\u0000b"] });
++  rejectsPublish({ names: Array(11).fill("A") });
++  assert.ok(validatePublishBody({ ...goodPublish(), names: ["x".repeat(80)] }).ok);
++  assert.ok(validatePublishBody({ ...goodPublish(), names: Array(10).fill("A") }).ok);
++});
++t("publish: date/venue/story/song", () => {
++  rejectsPublish({ date: "" }); rejectsPublish({ date: "2027-02-30" }); rejectsPublish({ date: 20270214 });
++  rejectsPublish({ venue: "x".repeat(201) }); rejectsPublish({ story: "x".repeat(5001) }); rejectsPublish({ story: "a\u0000" });
++  rejectsPublish({ song: "javascript:alert(1)" }); rejectsPublish({ song: "ftp://x.com" }); rejectsPublish({ song: "not a url" });
++  rejectsPublish({ song: "https://a.com/" + "x".repeat(2000) });
++  assert.ok(validatePublishBody({ ...goodPublish(), venue: "x".repeat(200), story: "x".repeat(5000) }).ok);
++});
++t("publish: events", () => {
++  const ev = { title: "A", when: "2027-02-14T10:30" };
++  rejectsPublish({ events: "x" }); rejectsPublish({ events: [null] }); rejectsPublish({ events: [{ ...ev, title: "" }] });
++  rejectsPublish({ events: [{ ...ev, title: "x".repeat(151) }] }); rejectsPublish({ events: [{ ...ev, when: "bad" }] });
++  rejectsPublish({ events: [{ title: "A" }] }); rejectsPublish({ events: [{ ...ev, location: "x".repeat(201) }] });
++  rejectsPublish({ events: [{ ...ev, description: "x".repeat(1001) }] }); rejectsPublish({ events: Array(31).fill(ev) });
++  assert.ok(validatePublishBody({ ...goodPublish(), events: Array(30).fill(ev) }).ok);
++  assert.ok(validatePublishBody({ ...goodPublish(), events: [{ title: "A", starts_at: "2027-02-14T10:30:00Z" }] }).ok);
++});
++t("publish: photos", () => {
++  const p = { name: "a.jpg", type: "image/jpeg", size: 10 };
++  rejectsPublish({ photos: [] }); rejectsPublish({ photos: undefined }); rejectsPublish({ photos: Array(21).fill(p) });
++  rejectsPublish({ photos: [{ ...p, type: "text/html" }] }); rejectsPublish({ photos: [{ ...p, type: "image/svg+xml" }] });
++  rejectsPublish({ photos: [{ ...p, size: 10 * 1024 * 1024 + 1 }] }); rejectsPublish({ photos: [{ ...p, size: 0 }] });
++  rejectsPublish({ photos: [{ ...p, size: "10" }] }); rejectsPublish({ photos: [{ ...p, size: 1.5 }] });
++  assert.ok(validatePublishBody({ ...goodPublish(), photos: Array(20).fill({ ...p, size: 10 * 1024 * 1024 }) }).ok);
++});
++t("publish: non-objects", () => { for (const x of [null, [], "x", 5, undefined]) assert.equal(validatePublishBody(x).ok, false); });
++
++const goodRsvp = () => ({ guest_name: " Ann ", email: "a@b.co", attending: true, guest_count: 2, message: "Yay" });
++const rejectsRsvp = (patch: Record<string, unknown>) => assert.equal(validateRsvpBody({ ...goodRsvp(), ...patch }).ok, false, JSON.stringify(patch));
++t("rsvp", () => {
++  const r = validateRsvpBody(goodRsvp()); assert.ok(r.ok && r.value.guest_name === "Ann" && r.value.guest_count === 2);
++  const no = validateRsvpBody({ ...goodRsvp(), attending: false }); assert.ok(no.ok && no.value.guest_count === 0);
++  const opt = validateRsvpBody({ guest_name: "A", attending: true }); assert.ok(opt.ok && opt.value.guest_count === 1 && opt.value.email === null && opt.value.message === null);
++  rejectsRsvp({ guest_name: "" }); rejectsRsvp({ guest_name: "  " }); rejectsRsvp({ guest_name: "x".repeat(201) }); rejectsRsvp({ guest_name: 4 });
++  rejectsRsvp({ email: "nope" }); rejectsRsvp({ email: "a@b" }); rejectsRsvp({ email: "a b@c.de" }); rejectsRsvp({ email: "a@" + "b".repeat(250) + ".com" });
++  rejectsRsvp({ attending: "yes" }); rejectsRsvp({ attending: undefined });
++  rejectsRsvp({ guest_count: -1 }); rejectsRsvp({ guest_count: 21 }); rejectsRsvp({ guest_count: 1.5 }); rejectsRsvp({ guest_count: "2" }); rejectsRsvp({ guest_count: NaN });
++  rejectsRsvp({ message: "x".repeat(2001) }); rejectsRsvp({ message: "a\u0000b" });
++  assert.ok(validateRsvpBody({ ...goodRsvp(), guest_count: 0 }).ok); assert.ok(validateRsvpBody({ ...goodRsvp(), guest_count: 20 }).ok);
++  assert.ok(validateRsvpBody({ ...goodRsvp(), message: "x".repeat(2000), guest_name: "x".repeat(200) }).ok);
++});
++
++console.log("client ip / hashing");
++t("headers", () => {
++  const h = (o: Record<string, string>) => new Headers(o);
++  assert.equal(getClientIp(h({ "x-real-ip": "1.2.3.4" })), "1.2.3.4");
++  assert.equal(getClientIp(h({ "x-forwarded-for": "5.6.7.8, 10.0.0.1" })), "5.6.7.8");
++  assert.equal(getClientIp(h({ "x-real-ip": "1.1.1.1", "x-forwarded-for": "2.2.2.2" })), "1.1.1.1");
++  assert.equal(getClientIp(h({ "x-forwarded-for": "garbage" })), "unknown");
++  assert.equal(getClientIp(h({})), "unknown");
++  assert.equal(getClientIp(h({ "x-real-ip": "::ffff:9.9.9.9" })), "9.9.9.9");
++});
++t("ipv6 /64 + hashing", () => {
++  assert.equal(normaliseIp("2001:db8:1:2:aaaa:bbbb:cccc:dddd"), normaliseIp("2001:db8:1:2::1"));
++  assert.notEqual(normaliseIp("2001:db8:1:2::1"), normaliseIp("2001:db8:1:3::1"));
++  assert.equal(normaliseIp("2001:db8::1"), "2001:0db8:0000:0000::/64");
++  const a = hashIp("1.2.3.4", "k1"), b = hashIp("1.2.3.4", "k2");
++  assert.match(a, /^[0-9a-f]{64}$/); assert.notEqual(a, b); assert.ok(!a.includes("1.2.3.4"));
++  assert.equal(a, hashIp("1.2.3.4", "k1"));
++});
++
++console.log("memory limiter (local-dev fallback)");
++t("3/hour publish, per-scope isolation, window reset", () => {
++  let now = 1_000_000; const s = createMemoryStore(() => now);
++  const o = { scope: "publish", limit: 3, windowSeconds: 3600 };
++  assert.deepEqual([1, 2, 3, 4, 5].map(() => s.check("ip1", o)), [true, true, true, false, false]);
++  assert.equal(s.check("ip2", o), true);                              // other IP unaffected
++  assert.equal(s.check("ip1", { ...o, scope: "rsvp:x", limit: 5 }), true); // other scope unaffected
++  now += 3599_000; assert.equal(s.check("ip1", o), false);            // still inside window
++  now += 2_000;    assert.equal(s.check("ip1", o), true);             // window expired -> reset
++});
++t("5/hour rsvp per slug", () => {
++  const s = createMemoryStore(() => 0);
++  const o = (slug: string) => ({ scope: `rsvp:${slug}`, limit: 5, windowSeconds: 3600 });
++  assert.deepEqual(Array.from({ length: 7 }, () => s.check("ip", o("a"))), [true, true, true, true, true, false, false]);
++  assert.equal(s.check("ip", o("b")), true);
++});
++
++console.log("tickets");
++t("sign / verify / tamper / expiry", () => {
++  const payload = { slug: "a-b", paths: ["a-b/0-x.jpg"], data: { names: ["A"], date: "2027-02-14", venue: null, story: null, song_url: null, events: [] }, exp: 2000 };
++  const tok = signTicket(payload, "secret");
++  const ok = verifyTicket(tok, "secret", 1000); assert.ok(ok.ok && ok.payload.slug === "a-b");
++  assert.ok(!verifyTicket(tok, "other", 1000).ok);                    // wrong key
++  assert.ok(!verifyTicket(tok, "secret", 2001).ok);                   // expired
++  const [body, sig] = tok.split(".");
++  const evil = Buffer.from(JSON.stringify({ ...payload, slug: "evil" })).toString("base64url");
++  assert.ok(!verifyTicket(`${evil}.${sig}`, "secret", 1000).ok);      // tampered payload
++  assert.ok(!verifyTicket(`${body}.${sig}x`, "secret", 1000).ok);
++  for (const x of [undefined, null, 5, "", "a", "a.b.c", "."]) assert.ok(!verifyTicket(x, "secret", 1000).ok);
++});
++
++console.log(`\n${n} test groups passed`);
+diff -ruN '--exclude=node_modules' '--exclude=.next' '--exclude=.git' '--exclude=.env.local' '--exclude=next-env.d.ts' '--exclude=package-lock.json' tribute-next/supabase/migrations/002_rate_limits.sql wedding-ratelimit-draft/supabase/migrations/002_rate_limits.sql
+--- tribute-next/supabase/migrations/002_rate_limits.sql	1970-01-01 05:30:00.000000000 +0530
++++ wedding-ratelimit-draft/supabase/migrations/002_rate_limits.sql	2026-12-07 00:22:26.582676310 +0530
+@@ -0,0 +1,116 @@
++-- 002_rate_limits.sql  (REVIEW DRAFT — not applied anywhere)
++--
++-- Run in the Supabase SQL Editor AFTER supabase/schema.sql. Safe to re-run.
++-- supabase/schema.sql itself is intentionally left untouched.
++--
++-- WHY: schema.sql let the public anon key (shipped to every browser) call publish_wedding(),
++-- INSERT into rsvps and INSERT into the wedding-photos bucket. Anyone could therefore bypass the
++-- Next.js API routes and skip Turnstile + rate limits by talking to Supabase directly.
++-- After this migration, ALL writes are performed by the API routes using a server-only
++-- SUPABASE_SERVICE_ROLE_KEY (which bypasses RLS). The anon key keeps READ-ONLY access to
++-- weddings / wedding_events (the public /w/[slug] page) and public photo URLs.
++--
++-- ORDER MATTERS: deploy the app code that uses the service-role key together with (or just before)
++-- running this migration; the OLD app build stops being able to publish/RSVP once this has run.
++
++-- ------------------------------------------------------------------------------------------
++-- 1) publish_wedding(): no longer callable with the anon / authenticated roles
++-- ------------------------------------------------------------------------------------------
++-- NB: on Supabase, new functions are granted to anon/authenticated by default privileges, so
++-- "revoke ... from public" alone is NOT enough — the roles must be revoked explicitly.
++revoke all on function public.publish_wedding(text, text[], date, text, text, text, text[], jsonb)
++  from public, anon, authenticated;
++grant execute on function public.publish_wedding(text, text[], date, text, text, text, text[], jsonb)
++  to service_role;
++
++-- ------------------------------------------------------------------------------------------
++-- 2) rsvps: no anon/authenticated inserts
++-- ------------------------------------------------------------------------------------------
++drop policy if exists "Anyone can RSVP" on public.rsvps;
++-- Belt and braces: even if someone re-adds a policy later, the role has no table privilege.
++revoke insert, update, delete, truncate on public.rsvps           from anon, authenticated;
++revoke insert, update, delete, truncate on public.weddings        from anon, authenticated;
++revoke insert, update, delete, truncate on public.wedding_events  from anon, authenticated;
++-- (anon keeps SELECT on weddings + wedding_events via the existing RLS read policies; rsvps stays unreadable.)
++
++-- ------------------------------------------------------------------------------------------
++-- 3) Storage: no anon/authenticated uploads to wedding-photos
++-- ------------------------------------------------------------------------------------------
++-- The bucket stays PUBLIC, so photos are still served by URL. Uploads now happen only through
++-- signed upload URLs that the server issues (createSignedUploadUrl, service role) after the
++-- Turnstile + rate-limit checks. Storage still enforces the 10 MB / image-mime limits on them.
++drop policy if exists "Anyone can upload wedding photos" on storage.objects;
++
++-- ------------------------------------------------------------------------------------------
++-- 4) Rate-limit counters (Postgres, fixed window)
++-- ------------------------------------------------------------------------------------------
++-- ip_hash : HMAC-SHA256 of the client IP (never the raw IP), hex
++-- scope   : 'publish'  or  'rsvp:<slug>'
++create table if not exists public.rate_limits (
++  ip_hash      text        not null,
++  scope        text        not null check (char_length(scope) <= 200),
++  count        int         not null default 0,
++  window_start timestamptz not null default now(),
++  expires_at   timestamptz not null,
++  primary key (ip_hash, scope)
++);
++create index if not exists rate_limits_expires_idx on public.rate_limits (expires_at);
++
++-- RLS on, and NO policies and NO grants for API roles: only service_role (and the SECURITY DEFINER
++-- function below) can touch this table.
++alter table public.rate_limits enable row level security;
++revoke all on public.rate_limits from public, anon, authenticated;
++
++-- Atomically counts one hit and says whether it is still within the limit.
++--   returns true  -> allowed (this hit is #1..p_limit within the current window)
++--   returns false -> over the limit (the hit is still counted)
++-- One INSERT ... ON CONFLICT DO UPDATE statement => race-free under concurrency (row lock on the PK).
++-- Expired windows are reset in the same statement. Expired rows of other keys are deleted on each call
++-- (cheap: indexed on expires_at). For a busy site, swap for the pg_cron job at the bottom.
++create or replace function public.check_rate_limit(
++  p_key            text,
++  p_scope          text,
++  p_limit          int,
++  p_window_seconds int
++) returns boolean
++language plpgsql
++security definer
++set search_path = public, pg_temp
++as $$
++declare
++  v_count int;
++begin
++  if p_key is null or p_key = '' or p_scope is null or p_scope = ''
++     or p_limit is null or p_limit < 1
++     or p_window_seconds is null or p_window_seconds < 1 then
++    raise exception 'invalid rate limit arguments';
++  end if;
++
++  delete from public.rate_limits where expires_at < now();
++
++  insert into public.rate_limits as r (ip_hash, scope, count, window_start, expires_at)
++  values (p_key, p_scope, 1, now(), now() + make_interval(secs => p_window_seconds))
++  on conflict (ip_hash, scope) do update
++    set count        = case when r.expires_at <= now() then 1 else r.count + 1 end,
++        window_start = case when r.expires_at <= now() then now() else r.window_start end,
++        expires_at   = case when r.expires_at <= now()
++                            then now() + make_interval(secs => p_window_seconds)
++                            else r.expires_at end
++  returning r.count into v_count;
++
++  return v_count <= p_limit;
++end;
++$$;
++
++revoke all on function public.check_rate_limit(text, text, int, int) from public, anon, authenticated;
++grant execute on function public.check_rate_limit(text, text, int, int) to service_role;
++
++-- ------------------------------------------------------------------------------------------
++-- OPTIONAL alternative/addition to delete-on-read: scheduled cleanup with pg_cron
++-- (Database -> Extensions -> enable "pg_cron", then run:)
++--
++-- select cron.schedule(
++--   'purge-rate-limits', '*/15 * * * *',
++--   $$ delete from public.rate_limits where expires_at < now() $$
++-- );
++-- -- and, if you use it, you may remove the DELETE line from check_rate_limit().

@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent, FormEvent, KeyboardEvent } from "react";
 import { useRouter } from "next/navigation";
+import TurnstileWidget, { turnstileConfigured } from "./TurnstileWidget";
 
 type NameRow = { id: number; value: string };
 type EventRow = { id: number; title: string; when: string; location: string };
@@ -17,6 +18,33 @@ type Invalid = {
 };
 
 const SUCCESS_MESSAGE = "Looking lovely. Your tribute is being prepared.";
+
+async function readJson<T>(res: Response): Promise<T & { error?: string }> {
+  try {
+    return await res.json();
+  } catch {
+    return {} as T & { error?: string }; // non-JSON response
+  }
+}
+
+/** PUT a file to a Supabase Storage signed upload URL (same wire format as supabase-js uploadToSignedUrl). */
+async function uploadToSignedUrl(signedUrl: string, file: File): Promise<void> {
+  let lastError = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const body = new FormData();
+      body.append("cacheControl", "3600");
+      body.append("", file);
+      const res = await fetch(signedUrl, { method: "PUT", body });
+      if (res.ok) return;
+      lastError = `HTTP ${res.status}`;
+      if (res.status === 400 || res.status === 403 || res.status === 413) break; // not retryable
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : "network error";
+    }
+  }
+  throw new Error(`Could not upload "${file.name}" (${lastError}). Please try again.`);
+}
 
 export default function TributeForm() {
   const router = useRouter();
@@ -39,6 +67,8 @@ export default function TributeForm() {
     message: "",
   });
   const [submitting, setSubmitting] = useState(false);
+  const [captcha, setCaptcha] = useState<string | null>(null);
+  const [captchaReset, setCaptchaReset] = useState(0);
 
   const previewUrls = useMemo(() => files.map((f) => URL.createObjectURL(f)), [files]);
   useEffect(() => () => previewUrls.forEach((u) => URL.revokeObjectURL(u)), [previewUrls]);
@@ -145,34 +175,56 @@ export default function TributeForm() {
       return;
     }
 
+    if (!turnstileConfigured) {
+      setStatus({ kind: "error", message: "Verification is not configured. // TODO: configure Turnstile keys" });
+      return;
+    }
+    if (!captcha) {
+      setStatus({ kind: "error", message: "Please complete the verification above and try again." });
+      return;
+    }
+
     setSubmitting(true);
     setStatus({ kind: "ok", message: SUCCESS_MESSAGE });
     try {
-      const body = new FormData();
-      cleanNames.forEach((n) => body.append("names", n));
-      body.append("date", date);
-      if (songValue) body.append("song", songValue);
-      if (venue.trim()) body.append("venue", venue.trim());
-      if (story.trim()) body.append("story", story.trim());
-      body.append("events", JSON.stringify(cleanEvents));
-      files.forEach((f) => body.append("photos", f, f.name));
+      // Step 1 — the server checks Turnstile + rate limit + validation, then returns signed upload URLs and a ticket.
+      const prepare = await fetch("/api/weddings", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          names: cleanNames,
+          date,
+          song: songValue || undefined,
+          venue: venue.trim() || undefined,
+          story: story.trim() || undefined,
+          events: cleanEvents,
+          photos: files.map((f) => ({ name: f.name, type: f.type, size: f.size })),
+          turnstileToken: captcha,
+        }),
+      });
+      const prepared = await readJson<{
+        slug?: string;
+        ticket?: string;
+        uploads?: { path: string; signedUrl: string }[];
+      }>(prepare);
+      if (!prepare.ok || !prepared.ticket || !prepared.uploads || prepared.uploads.length !== files.length) {
+        throw new Error(prepared.error || "Something went wrong. Please try again.");
+      }
 
-      const res = await fetch("/api/weddings", { method: "POST", body });
-      let data: { slug?: string; error?: string } = {};
-      try {
-        data = await res.json();
-      } catch {
-        /* non-JSON response (e.g. platform body-size limit) */
+      // Step 2 — photos go straight from the browser to Supabase Storage (not through Vercel's ~4.5 MB limit).
+      for (let i = 0; i < files.length; i++) {
+        await uploadToSignedUrl(prepared.uploads[i].signedUrl, files[i]);
       }
-      if (!res.ok || !data.slug) {
-        throw new Error(
-          data.error ||
-            (res.status === 413
-              ? "Your photos are too large to upload at once. Try fewer or smaller photos."
-              : "Something went wrong. Please try again."),
-        );
-      }
-      router.push(`/w/${data.slug}`);
+
+      // Step 3 — publish; the server verifies the signed ticket and that every photo arrived.
+      const fin = await fetch("/api/weddings/finalize", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ticket: prepared.ticket }),
+      });
+      const done = await readJson<{ slug?: string }>(fin);
+      if (!fin.ok || !done.slug) throw new Error(done.error || "Something went wrong. Please try again.");
+      router.push(`/w/${done.slug}`);
       // keep the loading state while navigating
     } catch (err) {
       setStatus({
@@ -180,6 +232,9 @@ export default function TributeForm() {
         message: err instanceof Error ? err.message : "Something went wrong. Please try again.",
       });
       setSubmitting(false);
+      // Turnstile tokens are single-use: get a fresh one for the next attempt.
+      setCaptcha(null);
+      setCaptchaReset((n) => n + 1);
     }
   }
 
@@ -387,6 +442,8 @@ export default function TributeForm() {
         </button>
         <p className="error">Each event needs a title and a date and time.</p>
       </div>
+
+      <TurnstileWidget onToken={setCaptcha} resetSignal={captchaReset} />
 
       <button type="submit" className="generate" disabled={submitting} aria-busy={submitting}>
         Generate my wedding site
